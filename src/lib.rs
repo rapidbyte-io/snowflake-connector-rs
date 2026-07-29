@@ -61,6 +61,31 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Uploading files
+//!
+//! With the `put` feature enabled, `PUT` runs as an ordinary statement and returns the eight columns every Snowflake
+//! driver reports: `source`, `target`, `source_size`, `target_size`, `source_compression`, `target_compression`,
+//! `status` and `message`. Snowflake does not accept the bytes itself, so the connector compresses, encrypts and
+//! uploads the file to the stage's storage backend directly.
+//!
+//! ```rust,no_run
+//! # use snowflake_connector_rs::{Result, Session};
+//! # async fn run(session: &Session) -> Result<()> {
+//! let uploaded = session
+//!     .query("PUT file:///tmp/data.csv @~/staging")
+//!     .await?
+//!     .collect::<Vec<_>>()
+//!     .await?;
+//!
+//! session
+//!     .query("COPY INTO example FROM @~/staging/data.csv.gz FILE_FORMAT = (TYPE = CSV)")
+//!     .await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Without the feature, a `PUT` statement fails with an explicit error rather than silently doing nothing.
 
 mod api_context;
 mod auth;

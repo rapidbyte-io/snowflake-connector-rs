@@ -7,6 +7,8 @@ mod test_column_metadata;
 mod test_decode;
 #[cfg(feature = "derive")]
 mod test_derive;
+#[cfg(feature = "put")]
+mod test_put;
 mod test_query_cancel;
 mod test_query_id;
 mod test_session_parameters;

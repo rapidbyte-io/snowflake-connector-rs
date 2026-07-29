@@ -51,4 +51,4 @@ jobs:
           done
 
       - name: Test integration
-        run: cargo test --profile ci --workspace --test integration
+        run: cargo test --profile ci --workspace --features put --test integration

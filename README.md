@@ -228,11 +228,74 @@ let client = Client::new(
 )?;
 ```
 
+## Uploading files with PUT
+
+With the `put` feature enabled, `PUT` runs as an ordinary statement and returns the
+same eight columns every Snowflake driver reports:
+
+```rust
+let rows = session
+    .query("PUT file:///tmp/data.csv @~/staging")
+    .await?
+    .collect::<Vec<_>>()
+    .await?;
+
+session
+    .query("COPY INTO example FROM @~/staging/data.csv.gz FILE_FORMAT = (TYPE = CSV)")
+    .await?;
+```
+
+The result columns are `source`, `target`, `source_size`, `target_size`,
+`source_compression`, `target_compression`, `status` and `message`, so they can also be
+decoded into a type:
+
+```rust
+#[derive(snowflake_connector_rs::FromRow)]
+struct Uploaded {
+    source: String,
+    target: String,
+    source_size: i64,
+    target_size: i64,
+    status: String,
+}
+
+let uploaded = session
+    .query_as::<Uploaded, _>("PUT file:///tmp/data.csv @~/staging")
+    .await?
+    .collect::<Vec<Uploaded>>()
+    .await?;
+```
+
+Snowflake does not accept the file contents itself: it answers a `PUT` with credentials
+for the stage's storage backend, and the connector uploads the file there directly.
+Internal stages (`@~`, `@%table`, named stages) are client-side encrypted, so files are
+compressed, encrypted and only then uploaded.
+
+Behaviour worth knowing:
+
+- Glob patterns are expanded locally, so `PUT file:///exports/*.csv @stage` uploads every
+  match and returns one row per file. A file that fails to upload becomes an `ERROR` row
+  rather than failing the whole statement.
+- Files are gzipped and gain a `.gz` suffix unless they are already compressed, in which
+  case they are uploaded unchanged. Set `AUTO_COMPRESS = FALSE` to upload as-is.
+- Uploads are held in memory, so files above 256 MiB are rejected with an explicit error.
+  Multipart upload is not implemented yet.
+- Supported stage backends are S3, Azure Blob Storage, GCS (with a downscoped access
+  token) and `LOCAL_FS`. GCS stages that issue presigned URLs are not supported.
+- `GET` (downloading from a stage) is not implemented and reports an explicit error.
+
+**Cancellation safety:** the Snowflake statement has already completed by the time the
+upload starts, so [`QueryCanceller`] cannot stop an upload in flight, and dropping the
+future may leave a partially written object in the stage.
+
+[`QueryCanceller`]: https://docs.rs/snowflake-connector-rs/latest/snowflake_connector_rs/struct.QueryCanceller.html
+
 ## Cargo features
 
 - `derive` (enabled by default): re-exports the `FromRow` derive macro.
 - `key-pair-auth` (enabled by default): key-pair (JWT) authentication.
 - `external-browser-sso`: external browser SSO authentication (experimental; see above).
+- `put`: uploading local files to a stage with `PUT` (see above).
 - `pkcs8-des`: support for DES-encrypted private keys.
 - `pkcs8-3des`: support for 3DES-encrypted private keys.
 
