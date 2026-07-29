@@ -29,7 +29,8 @@ pub(super) struct UploadObject<'a> {
     /// Base64 SHA-256 of the bytes as they were before encryption.
     pub(super) digest_b64: &'a str,
     pub(super) encryption: Option<&'a EncryptedFile>,
-    pub(super) gzip_encoded: bool,
+    /// The HTTP content coding of `body`, if it has one.
+    pub(super) content_encoding: Option<&'a str>,
 }
 
 /// The storage backend behind a stage.

@@ -157,7 +157,7 @@ mod tests {
                     body: b"ciphertext".to_vec(),
                     digest_b64: "ZGlnZXN0",
                     encryption: Some(&encrypted),
-                    gzip_encoded: true,
+                    content_encoding: Some("gzip"),
                 },
             )
             .unwrap()

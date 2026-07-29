@@ -32,8 +32,6 @@ const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
 /// Above this size, compression is worth handing to a blocking thread.
 const COMPRESS_BLOCKING_BYTES: usize = 1024 * 1024;
 
-const GZIP: &str = "GZIP";
-
 /// Run a `PUT`: upload every selected file, then describe the outcome as an ordinary result set.
 pub(super) async fn execute_upload(
     sql: &str,
@@ -137,7 +135,7 @@ async fn upload_one(
                 body,
                 digest_b64: &digest_b64,
                 encryption: encrypted.as_ref(),
-                gzip_encoded: compressed.target_compression == GZIP,
+                content_encoding: compressed.content_encoding,
             },
         )
         .await?;

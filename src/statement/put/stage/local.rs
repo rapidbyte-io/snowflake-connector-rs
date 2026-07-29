@@ -50,7 +50,7 @@ mod tests {
                 body: b"payload".to_vec(),
                 digest_b64: "digest",
                 encryption: None,
-                gzip_encoded: true,
+                content_encoding: Some("gzip"),
             })
             .unwrap();
 
@@ -71,7 +71,7 @@ mod tests {
                 body: b"payload".to_vec(),
                 digest_b64: "digest",
                 encryption: None,
-                gzip_encoded: false,
+                content_encoding: None,
             })
             .unwrap_err()
             .into();

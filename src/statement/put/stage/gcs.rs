@@ -75,9 +75,9 @@ impl GcsStage {
             .header("authorization", format!("Bearer {}", self.access_token))
             .header("x-goog-meta-sfc-digest", object.digest_b64);
 
-        if object.gzip_encoded {
-            // Deliberately blank: telling GCS the object is gzip makes it transparently decompress on download, which
-            // would hand Snowflake bytes it did not stage.
+        if object.content_encoding.is_some() {
+            // Deliberately blank rather than the real coding: GCS transparently decompresses on read whatever it is
+            // told the object is encoded with, which would hand Snowflake bytes it never staged.
             request = request.header("content-encoding", "");
         }
 
@@ -180,7 +180,7 @@ mod tests {
                     body: b"ciphertext".to_vec(),
                     digest_b64: "ZGlnZXN0",
                     encryption: Some(&encrypted),
-                    gzip_encoded: true,
+                    content_encoding: Some("gzip"),
                 },
             )
             .unwrap()
@@ -217,7 +217,7 @@ mod tests {
                     body: b"plain".to_vec(),
                     digest_b64: "ZA==",
                     encryption: None,
-                    gzip_encoded: false,
+                    content_encoding: None,
                 },
             )
             .unwrap()

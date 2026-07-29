@@ -224,7 +224,7 @@ mod tests {
             body: b"ciphertext".to_vec(),
             digest_b64: "ZGlnZXN0",
             encryption: Some(encrypted),
-            gzip_encoded: true,
+            content_encoding: Some("gzip"),
         }
     }
 
@@ -305,7 +305,7 @@ mod tests {
                     body: b"plain".to_vec(),
                     digest_b64: "ZA==",
                     encryption: None,
-                    gzip_encoded: false,
+                    content_encoding: None,
                 },
             )
             .unwrap()
