@@ -42,7 +42,7 @@ impl QueryApiClient {
         let request = self
             .api
             .request(Method::POST, url)
-            .header(ACCEPT, "application/snowflake")
+            .header(ACCEPT, accept_for(parts.sql()))
             .header(CONTENT_TYPE, "application/json")
             .header(
                 AUTHORIZATION,
@@ -84,6 +84,29 @@ impl QueryApiClient {
 
         parse_query_response(body).map_err(Error::from)
     }
+}
+
+/// The result format to ask Snowflake for.
+///
+/// `application/snowflake` advertises that the client can read the Arrow result format. Snowflake rejects that for a
+/// file transfer, which has no result set of its own, answering
+/// `Unsupported feature 'unsupported_requested_format:snowflake'`, so `PUT` and `GET` must ask for JSON instead.
+fn accept_for(sql: &str) -> &'static str {
+    if is_file_transfer(sql) {
+        "application/json"
+    } else {
+        "application/snowflake"
+    }
+}
+
+/// Whether the statement is a `PUT` or `GET` file transfer.
+///
+/// Only the leading keyword counts, as in the other drivers: a statement that merely mentions those words, such as
+/// `SELECT GET_PATH(v, 'a')`, must not be misread as a transfer.
+fn is_file_transfer(sql: &str) -> bool {
+    sql.split_whitespace().next().is_some_and(|keyword| {
+        keyword.eq_ignore_ascii_case("PUT") || keyword.eq_ignore_ascii_case("GET")
+    })
 }
 
 #[cfg(test)]
@@ -137,6 +160,7 @@ mod tests {
             "{request_line}"
         );
         assert!(request.contains("accept: application/snowflake"));
+        assert!(!request.contains("accept: application/json"));
         assert!(request.contains("content-type: application/json"));
         assert!(request.contains(r#"authorization: Snowflake Token="test-token""#));
         assert!(request.to_ascii_lowercase().contains(&format!(
@@ -182,5 +206,35 @@ mod tests {
 
         server.abort();
         let _ = server.await;
+    }
+
+    #[test]
+    fn a_file_transfer_asks_for_json_because_snowflake_refuses_arrow_for_it() {
+        for sql in [
+            "PUT file:///tmp/a.csv @stage",
+            "put file:///tmp/a.csv @stage",
+            "  GET @stage file:///tmp/out/",
+        ] {
+            assert_eq!(accept_for(sql), "application/json", "sql: {sql}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_statement_still_advertises_the_arrow_format() {
+        for sql in [
+            "SELECT 1",
+            // A statement that merely mentions the keywords is not a transfer.
+            "SELECT GET_PATH(v, 'a') FROM t",
+            "SELECT 'PUT' AS action",
+            "INSERT INTO t VALUES ('GET')",
+        ] {
+            assert_eq!(accept_for(sql), "application/snowflake", "sql: {sql}");
+        }
+    }
+
+    #[test]
+    fn an_empty_statement_is_not_a_file_transfer() {
+        assert!(!is_file_transfer(""));
+        assert!(!is_file_transfer("   "));
     }
 }
