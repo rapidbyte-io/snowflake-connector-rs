@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+#[cfg(feature = "put")]
+use super::IoError;
 use super::{
     CancelledError, Error, InternalError, NetworkError, ProtocolError, RowsetParseError,
     ServerError, SessionExpiredError, TimeoutError, repr::Repr,
@@ -20,6 +22,8 @@ pub(crate) enum QueryScopedRepr {
     Server(ServerError),
     Cancelled(CancelledError),
     SessionExpired(SessionExpiredError),
+    #[cfg(feature = "put")]
+    Io(IoError),
 }
 
 pub(crate) type QueryScopedResult<T> = std::result::Result<T, QueryScopedError>;
@@ -75,8 +79,20 @@ impl From<QueryScopedError> for Error {
                 }
                 Repr::SessionExpired(error)
             }
+            #[cfg(feature = "put")]
+            QueryScopedRepr::Io(error) => Repr::Io {
+                error,
+                query_id: Some(query_id),
+            },
         };
         Error::new(repr)
+    }
+}
+
+#[cfg(feature = "put")]
+impl From<IoError> for QueryScopedRepr {
+    fn from(error: IoError) -> Self {
+        Self::Io(error)
     }
 }
 
@@ -143,6 +159,8 @@ pub(crate) fn with_optional_query_id(
             QueryScopedRepr::Server(error) => error.into(),
             QueryScopedRepr::Cancelled(error) => error.into(),
             QueryScopedRepr::SessionExpired(error) => error.into(),
+            #[cfg(feature = "put")]
+            QueryScopedRepr::Io(error) => error.into(),
         },
     }
 }

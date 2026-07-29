@@ -151,6 +151,9 @@ mod tests {
     ) -> WireQueryData {
         WireQueryData {
             query_id: Arc::from("query-id"),
+            command: None,
+            #[cfg(feature = "put")]
+            transfer: None,
             get_result_url: None,
             returned: Some(1),
             total: None,

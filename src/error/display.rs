@@ -3,6 +3,8 @@ use std::{
     fmt::{self, Display},
 };
 
+#[cfg(feature = "put")]
+use super::repr::IoError;
 use super::{
     Error,
     repr::{
@@ -60,6 +62,17 @@ impl Display for Error {
                     f,
                     "chunk download failed with HTTP {status}: {body_preview}"
                 )
+            }
+            #[cfg(feature = "put")]
+            Repr::Network {
+                error:
+                    NetworkError::StageUpload {
+                        status,
+                        body_preview,
+                    },
+                ..
+            } => {
+                write!(f, "stage upload failed with HTTP {status}: {body_preview}")
             }
             Repr::Server(ServerError {
                 code,
@@ -160,6 +173,12 @@ impl Display for Error {
                 write!(f, "unsupported result format: {message}")
             }
             Repr::Protocol {
+                error: ProtocolError::UnsupportedCommand(command),
+                ..
+            } => {
+                write!(f, "unsupported Snowflake command in response: {command}")
+            }
+            Repr::Protocol {
                 error:
                     ProtocolError::InvalidChunkFormat {
                         message,
@@ -188,6 +207,24 @@ impl Display for Error {
                 ..
             } => f.write_str("future join error"),
             Repr::BindEncode { message, .. } => write!(f, "bind encode error: {message}"),
+            #[cfg(feature = "put")]
+            Repr::Io {
+                error: IoError::FileRead { path, .. },
+                ..
+            } => write!(f, "failed to read local file {path}"),
+            #[cfg(feature = "put")]
+            Repr::Io {
+                error: IoError::FileTooLarge { path, size, limit },
+                ..
+            } => write!(
+                f,
+                "local file {path} is {size} bytes, above the {limit} byte upload limit"
+            ),
+            #[cfg(feature = "put")]
+            Repr::Io {
+                error: IoError::StageWrite { path, .. },
+                ..
+            } => write!(f, "failed to write staged file {path}"),
             Repr::Other(message) => write!(f, "snowflake connector error: {message}"),
             Repr::Schema(error) => Display::fmt(error, f),
             Repr::CellDecode(error) => Display::fmt(error, f),
@@ -246,6 +283,11 @@ impl StdError for Error {
             } => Some(source.as_ref()),
             Repr::Internal {
                 error: InternalError::FutureJoin(source),
+                ..
+            } => Some(source),
+            #[cfg(feature = "put")]
+            Repr::Io {
+                error: IoError::FileRead { source, .. } | IoError::StageWrite { source, .. },
                 ..
             } => Some(source),
             Repr::BindEncode {

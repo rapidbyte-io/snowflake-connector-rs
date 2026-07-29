@@ -5,6 +5,8 @@ mod cancel;
 mod executor;
 mod handle;
 mod manifest;
+#[cfg(feature = "put")]
+mod put;
 pub(crate) mod wire;
 
 pub(crate) use builder::StatementParts;

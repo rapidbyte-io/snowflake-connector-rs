@@ -65,6 +65,13 @@ uuid = { version = "1.24", features = [
     "v4",
 ] }
 
+aes = { version = "0.9", optional = true }
+cbc = { version = "0.2", optional = true, features = [
+    "alloc",
+] }
+getrandom = { version = "0.4", optional = true }
+glob = { version = "0.3", optional = true }
+
 pkcs8 = { version = "0.10", optional = true, features = [
     "encryption",
     "pem",
@@ -116,6 +123,16 @@ key-pair-auth = [
 pkcs8-3des = [
     "key-pair-auth",
     "pkcs8/3des",
+]
+# Uploading local files to a stage with `PUT`.
+put = [
+    "dep:aes",
+    "dep:cbc",
+    "dep:getrandom",
+    "dep:glob",
+    "dep:sha2",
+    "tokio/fs",
+    "tokio/io-util",
 ]
 pkcs8-des = [
     "key-pair-auth",
@@ -177,4 +194,12 @@ required-features = [
 name = "query_cancel"
 required-features = [
     "external-browser-sso",
+]
+
+[[example]]
+name = "put_file"
+required-features = [
+    "derive",
+    "external-browser-sso",
+    "put",
 ]

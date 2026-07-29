@@ -106,15 +106,26 @@ impl StatementExecutor {
 
         // Mark terminality before building the local result manifest. Local schema/manifest failures do not make a
         // completed server-side query look ambiguous.
+        //
+        // A file-transfer command is terminal here too: the server-side statement really has completed, and the
+        // transfer that follows is client-side work.
         guard.mark_terminal();
-        self.finish_response(response, &control)
+        let mut data = self.classify_response(response, &control)?;
+        match data.command.take() {
+            None => self.build_result_set(data).map_err(Error::from),
+            Some(command) => self.execute_command(command, data, &parts, &control).await,
+        }
     }
 
-    fn finish_response(
-        self,
+    /// Validate a terminal response and take ownership of its `data` payload.
+    ///
+    /// Every failure classification lives here, so both the ordinary result path and the file-transfer path see an
+    /// already-validated payload.
+    fn classify_response(
+        &self,
         response: WireQueryResponse,
         control: &QueryControl,
-    ) -> Result<ResultCursor> {
+    ) -> Result<WireQueryData> {
         let query_id = control.query_id();
         if control.cancel_intent() && response.is_cancellation_marker() {
             return Err(with_optional_query_id(
@@ -157,7 +168,72 @@ impl StatementExecutor {
             ));
         }
 
-        self.build_result_set(data).map_err(Error::from)
+        Ok(data)
+    }
+
+    /// Run a `data.command` response that the ordinary result path cannot serve.
+    ///
+    /// Such a response carries no rowset and no rowtype, so without this branch it would build an empty cursor and
+    /// silently skip the work the command asked for.
+    #[cfg(not(feature = "put"))]
+    async fn execute_command(
+        self,
+        command: String,
+        _data: WireQueryData,
+        _parts: &StatementParts,
+        control: &QueryControl,
+    ) -> Result<ResultCursor> {
+        Err(with_optional_query_id(
+            ProtocolError::unsupported_command(command),
+            control.query_id(),
+        ))
+    }
+
+    /// Run a `data.command` response that the ordinary result path cannot serve.
+    ///
+    /// An upload transfers the files itself and then feeds a synthesized payload back through
+    /// [`Self::build_result_set`], so the caller receives a normal [`ResultCursor`] over the standard upload columns.
+    ///
+    /// # Cancellation safety
+    ///
+    /// The server-side statement has already completed by the time this runs, so
+    /// [`QueryCanceller`](crate::QueryCanceller) cannot stop an upload in flight, and dropping this future may leave a
+    /// partially written object in the stage.
+    #[cfg(feature = "put")]
+    async fn execute_command(
+        self,
+        command: String,
+        data: WireQueryData,
+        parts: &StatementParts,
+        control: &QueryControl,
+    ) -> Result<ResultCursor> {
+        use super::wire::response::UPLOAD_COMMAND;
+
+        if command != UPLOAD_COMMAND {
+            return Err(with_optional_query_id(
+                ProtocolError::unsupported_command(command),
+                control.query_id(),
+            ));
+        }
+
+        let query_id = Arc::clone(&data.query_id);
+        let Some(transfer) = data.transfer else {
+            return Err(with_optional_query_id(
+                ProtocolError::missing_field("data.stageInfo"),
+                control.query_id(),
+            ));
+        };
+
+        let uploaded = super::put::execute_upload(
+            parts.sql(),
+            query_id,
+            transfer,
+            &self.chunk_http,
+            &self.runtime.blocking_parse_limiter(),
+        )
+        .await?;
+
+        self.build_result_set(uploaded).map_err(Error::from)
     }
 
     fn build_result_set(self, data: WireQueryData) -> QueryScopedResult<ResultCursor> {
@@ -340,6 +416,9 @@ mod tests {
     fn whitespace_empty_inline_query_data(rowset: &'static [u8]) -> WireQueryData {
         WireQueryData {
             query_id: Arc::from("query-id"),
+            command: None,
+            #[cfg(feature = "put")]
+            transfer: None,
             get_result_url: None,
             returned: None,
             total: None,
@@ -370,6 +449,38 @@ mod tests {
             Ok(_) => panic!("expected statement execution to fail"),
             Err(err) => err,
         }
+    }
+
+    #[cfg(not(feature = "put"))]
+    #[tokio::test]
+    async fn file_transfer_response_without_the_put_feature_is_an_explicit_error() {
+        // Without the feature the response carries no rowset and no rowtype, so the generic path would build an
+        // empty cursor and silently skip the upload. It must fail loudly instead.
+        let error = execute_single_response_err(
+            r#"{"data":{"queryId":"query-id","command":"UPLOAD","src_locations":["/tmp/a.csv"]},"success":true}"#,
+        )
+        .await;
+
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        assert_eq!(
+            error.to_string(),
+            "unsupported Snowflake command in response: UPLOAD"
+        );
+        assert_eq!(error.query_id(), Some("query-id"));
+    }
+
+    #[tokio::test]
+    async fn download_command_responses_are_rejected() {
+        let error = execute_single_response_err(
+            r#"{"data":{"queryId":"query-id","command":"DOWNLOAD"},"success":true}"#,
+        )
+        .await;
+
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        assert_eq!(
+            error.to_string(),
+            "unsupported Snowflake command in response: DOWNLOAD"
+        );
     }
 
     #[test]
@@ -692,6 +803,9 @@ mod tests {
         };
         let response = WireQueryData {
             query_id: Arc::from("query-id"),
+            command: None,
+            #[cfg(feature = "put")]
+            transfer: None,
             get_result_url: None,
             returned: Some(BLOCKING_PARSE_CELLS as i64),
             total: None,
@@ -737,6 +851,9 @@ mod tests {
         };
         let response = WireQueryData {
             query_id: Arc::from("query-id"),
+            command: None,
+            #[cfg(feature = "put")]
+            transfer: None,
             get_result_url: None,
             returned: Some(BLOCKING_PARSE_CELLS as i64),
             total: None,
@@ -777,6 +894,9 @@ mod tests {
         };
         let response = WireQueryData {
             query_id: Arc::from("query-id"),
+            command: None,
+            #[cfg(feature = "put")]
+            transfer: None,
             get_result_url: None,
             returned: Some(BLOCKING_PARSE_CELLS as i64),
             total: None,

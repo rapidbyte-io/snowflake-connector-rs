@@ -36,6 +36,11 @@ pub(crate) enum Repr {
         error: InternalError,
         query_id: Option<Arc<str>>,
     },
+    #[cfg(feature = "put")]
+    Io {
+        error: IoError,
+        query_id: Option<Arc<str>>,
+    },
     Other(Box<str>),
 }
 
@@ -66,8 +71,19 @@ pub(crate) enum AuthError {
 #[derive(Debug)]
 pub(crate) enum NetworkError {
     Http(reqwest::Error),
-    HttpStatus { status: u16, body_preview: Box<str> },
-    ChunkDownload { status: u16, body_preview: Box<str> },
+    HttpStatus {
+        status: u16,
+        body_preview: Box<str>,
+    },
+    ChunkDownload {
+        status: u16,
+        body_preview: Box<str>,
+    },
+    #[cfg(feature = "put")]
+    StageUpload {
+        status: u16,
+        body_preview: Box<str>,
+    },
 }
 
 #[derive(Debug)]
@@ -122,11 +138,31 @@ pub(crate) enum ProtocolError {
     InvalidResponseHeaderValue(InvalidHeaderValue),
     NoPollingUrlAsyncQuery,
     UnsupportedResultFormat(Box<str>),
+    UnsupportedCommand(Box<str>),
     InvalidChunkFormat {
         message: Box<str>,
         source: Option<Box<dyn StdError + Send + Sync>>,
     },
     RowsetParse(RowsetParseError),
+}
+
+/// Local filesystem failures raised while staging a file for upload.
+#[cfg(feature = "put")]
+#[derive(Debug)]
+pub(crate) enum IoError {
+    FileRead {
+        path: Box<str>,
+        source: std::io::Error,
+    },
+    FileTooLarge {
+        path: Box<str>,
+        size: u64,
+        limit: u64,
+    },
+    StageWrite {
+        path: Box<str>,
+        source: std::io::Error,
+    },
 }
 
 #[derive(Debug)]

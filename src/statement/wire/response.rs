@@ -10,6 +10,9 @@ use crate::error::ProtocolError;
 pub(crate) const SESSION_EXPIRED: &str = "390112";
 pub(crate) const QUERY_IN_PROGRESS_CODE: &str = "333333";
 pub(crate) const QUERY_IN_PROGRESS_ASYNC_CODE: &str = "333334";
+/// `data.command` for a `PUT`: the connector must transfer the files itself.
+#[cfg(feature = "put")]
+pub(crate) const UPLOAD_COMMAND: &str = "UPLOAD";
 const QUERY_CANCELLED_CODE: &str = "000604";
 const QUERY_CANCELLED_SQL_STATE: &str = "57014";
 
@@ -40,6 +43,10 @@ impl WireQueryResponse {
 #[derive(Debug)]
 pub(crate) struct WireQueryData {
     pub(crate) query_id: Arc<str>,
+    /// `"UPLOAD"` or `"DOWNLOAD"` for a file-transfer command, absent for every other statement.
+    pub(crate) command: Option<String>,
+    #[cfg(feature = "put")]
+    pub(crate) transfer: Option<super::put::WireTransferPayload>,
     pub(crate) get_result_url: Option<String>,
     pub(crate) returned: Option<i64>,
     pub(crate) total: Option<i64>,
@@ -66,6 +73,21 @@ struct BorrowedWireQueryResponse<'a> {
 #[serde(rename_all = "camelCase")]
 struct BorrowedWireQueryData<'a> {
     query_id: Option<String>,
+    command: Option<String>,
+    // The file-transfer fields sit directly on `data` alongside `command`. They are listed here as plain siblings
+    // rather than collected with `#[serde(flatten)]`, because flattening buffers the map into an intermediate value
+    // and would break the `#[serde(borrow)]` on `rowset` below.
+    #[cfg(feature = "put")]
+    #[serde(rename = "src_locations")]
+    src_locations: Option<serde_json::Value>,
+    #[cfg(feature = "put")]
+    auto_compress: Option<serde_json::Value>,
+    #[cfg(feature = "put")]
+    source_compression: Option<serde_json::Value>,
+    #[cfg(feature = "put")]
+    stage_info: Option<serde_json::Value>,
+    #[cfg(feature = "put")]
+    encryption_material: Option<serde_json::Value>,
     get_result_url: Option<String>,
     returned: Option<i64>,
     total: Option<i64>,
@@ -104,6 +126,17 @@ pub(crate) fn parse_query_response(body: Bytes) -> Result<WireQueryResponse, Pro
                     .query_id
                     .map(Arc::from)
                     .ok_or_else(|| ProtocolError::missing_field("data.queryId"))?,
+                command: d.command,
+                #[cfg(feature = "put")]
+                transfer: super::put::WireTransferPayload::from_parts(
+                    super::put::WireTransferParts {
+                        src_locations: d.src_locations,
+                        auto_compress: d.auto_compress,
+                        source_compression: d.source_compression,
+                        stage_info: d.stage_info,
+                        encryption_material: d.encryption_material,
+                    },
+                )?,
                 get_result_url: d.get_result_url,
                 returned: d.returned,
                 total: d.total,

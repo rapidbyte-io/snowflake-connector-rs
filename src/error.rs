@@ -26,6 +26,8 @@ pub(crate) use parse::RowsetParseError;
 pub(crate) use query_scoped::{
     QueryScopedError, QueryScopedRepr, QueryScopedResult, with_optional_query_id,
 };
+#[cfg(feature = "put")]
+pub(crate) use repr::IoError;
 pub(crate) use repr::{
     AuthError, CancelledError, ConfigError, InternalError, NetworkError, ProtocolError,
     ServerError, SessionExpiredError, TimeoutError,
@@ -142,6 +144,9 @@ pub enum ErrorKind {
     Decode,
     /// Connector-internal runtime work failed, such as a cancelled or panicked task join.
     Internal,
+    /// A local filesystem operation failed, such as reading a file selected for upload.
+    #[cfg(feature = "put")]
+    Io,
     /// Caller-supplied fallback error created via [`Error::other`].
     Other,
 }
@@ -172,6 +177,8 @@ impl Error {
             | Repr::CustomPlan(_)
             | Repr::RowConversion(_) => ErrorKind::Decode,
             Repr::Internal { .. } => ErrorKind::Internal,
+            #[cfg(feature = "put")]
+            Repr::Io { .. } => ErrorKind::Io,
             Repr::Other(_) => ErrorKind::Other,
         }
     }
@@ -211,6 +218,8 @@ impl Error {
             | Repr::Timeout { query_id, .. }
             | Repr::Protocol { query_id, .. }
             | Repr::Internal { query_id, .. } => query_id.as_deref(),
+            #[cfg(feature = "put")]
+            Repr::Io { query_id, .. } => query_id.as_deref(),
             Repr::Server(ServerError { query_id, .. }) => query_id.as_deref(),
             Repr::Cancelled(CancelledError { query_id, .. }) => query_id.as_deref(),
             Repr::SessionExpired(SessionExpiredError { query_id, .. }) => query_id.as_deref(),
@@ -381,6 +390,16 @@ impl From<InternalError> for Error {
     }
 }
 
+#[cfg(feature = "put")]
+impl From<IoError> for Error {
+    fn from(error: IoError) -> Self {
+        Self::new(Repr::Io {
+            error,
+            query_id: None,
+        })
+    }
+}
+
 impl From<CellDecodeError> for Error {
     fn from(error: CellDecodeError) -> Self {
         Self::new(Repr::CellDecode(error))
@@ -504,6 +523,39 @@ impl NetworkError {
             body_preview: truncate_preview_lossy_bytes(body.as_ref(), JSON_BODY_PREVIEW_MAX_BYTES),
         }
     }
+
+    #[cfg(feature = "put")]
+    pub(crate) fn stage_upload(status: u16, body: impl AsRef<[u8]>) -> Self {
+        Self::StageUpload {
+            status,
+            body_preview: truncate_preview_lossy_bytes(body.as_ref(), JSON_BODY_PREVIEW_MAX_BYTES),
+        }
+    }
+}
+
+#[cfg(feature = "put")]
+impl IoError {
+    pub(crate) fn file_read(path: impl Into<String>, source: std::io::Error) -> Self {
+        Self::FileRead {
+            path: path.into().into_boxed_str(),
+            source,
+        }
+    }
+
+    pub(crate) fn file_too_large(path: impl Into<String>, size: u64, limit: u64) -> Self {
+        Self::FileTooLarge {
+            path: path.into().into_boxed_str(),
+            size,
+            limit,
+        }
+    }
+
+    pub(crate) fn stage_write(path: impl Into<String>, source: std::io::Error) -> Self {
+        Self::StageWrite {
+            path: path.into().into_boxed_str(),
+            source,
+        }
+    }
 }
 
 impl ServerError {
@@ -618,6 +670,13 @@ impl ProtocolError {
         Self::UnsupportedResultFormat(message.into().into_boxed_str())
     }
 
+    pub(crate) fn unsupported_command(command: impl Into<String>) -> Self {
+        Self::UnsupportedCommand(truncate_preview_chars(
+            &command.into(),
+            VALUE_PREVIEW_MAX_CHARS,
+        ))
+    }
+
     pub(crate) fn chunk_format(message: impl Into<String>) -> Self {
         Self::InvalidChunkFormat {
             message: message.into().into_boxed_str(),
@@ -628,6 +687,14 @@ impl ProtocolError {
     pub(crate) fn gzip_decode(source: std::io::Error) -> Self {
         Self::InvalidChunkFormat {
             message: Box::from("gzip decompression failed"),
+            source: Some(Box::new(source)),
+        }
+    }
+
+    #[cfg(feature = "put")]
+    pub(crate) fn gzip_encode(source: std::io::Error) -> Self {
+        Self::InvalidChunkFormat {
+            message: Box::from("gzip compression failed"),
             source: Some(Box::new(source)),
         }
     }
