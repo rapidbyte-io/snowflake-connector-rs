@@ -274,19 +274,37 @@ compressed, encrypted and only then uploaded.
 Behaviour worth knowing:
 
 - Glob patterns are expanded locally, so `PUT file:///exports/*.csv @stage` uploads every
-  match and returns one row per file. A file that fails to upload becomes an `ERROR` row
-  rather than failing the whole statement.
+  match and returns one row per file, with `source` holding the file's base name. As in
+  the other drivers, `*` does not match hidden files, and `file://~/...` and relative
+  paths resolve against the home and working directories.
+- Files upload up to `PARALLEL` at a time (Snowflake's default is 4). Every file is
+  checked locally first, so a missing file or a name collision fails the statement
+  before anything is uploaded.
+- A file that fails to upload fails the whole statement with an error naming it, as the
+  other drivers do by default. Files uploaded before the failure stay in the stage.
+- `OVERWRITE` defaults to `FALSE`: a file whose target name is already in the stage is
+  left alone and reported as `SKIPPED`, so re-running a failed load only uploads what is
+  missing. Add `OVERWRITE = TRUE` to replace staged files.
 - Files are gzipped and gain a `.gz` suffix unless they are already compressed, in which
-  case they are uploaded unchanged. Set `AUTO_COMPRESS = FALSE` to upload as-is.
-- Uploads are held in memory, so files above 256 MiB are rejected with an explicit error.
+  case they are uploaded unchanged. Compression is recognised by extension, then by the
+  file's first bytes; a text extension such as `.csv` always means uncompressed. Set
+  `AUTO_COMPRESS = FALSE` to upload as-is. Two
+  files that would land on the same target name, such as `a.csv` and `a.csv.gz`, are
+  rejected rather than one silently replacing the other.
+- Stage credentials are short-lived. If they expire partway through a long upload, the
+  connector re-issues the `PUT` for fresh ones, as the other drivers do.
+- Uploads are held in memory, so files above 256 MiB are rejected with an explicit error,
+  and parallel uploads share a memory budget so large files do not multiply the footprint.
   Multipart upload is not implemented yet.
-- Supported stage backends are S3, Azure Blob Storage, GCS (with a downscoped access
-  token) and `LOCAL_FS`. GCS stages that issue presigned URLs are not supported.
+- Supported stage backends are S3, Azure Blob Storage and GCS (with a downscoped access
+  token). GCS stages that issue presigned URLs are not supported.
 - `GET` (downloading from a stage) is not implemented and reports an explicit error.
 
 **Cancellation safety:** the Snowflake statement has already completed by the time the
-upload starts, so [`QueryCanceller`] cannot stop an upload in flight, and dropping the
-future may leave a partially written object in the stage.
+upload starts, so [`QueryCanceller`] cannot stop an upload in flight. Each file is written
+with a single request that the storage backend applies atomically, so dropping the future
+never leaves a partial object, but it can leave some of a glob's files uploaded and the
+rest not.
 
 [`QueryCanceller`]: https://docs.rs/snowflake-connector-rs/latest/snowflake_connector_rs/struct.QueryCanceller.html
 

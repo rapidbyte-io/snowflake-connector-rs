@@ -80,10 +80,21 @@ pub(crate) enum NetworkError {
         body_preview: Box<str>,
     },
     #[cfg(feature = "put")]
-    StageUpload {
+    StageRequest {
+        operation: StageOperation,
+        /// The target object name, so a failure in a glob says which file it was.
+        object: Box<str>,
         status: u16,
         body_preview: Box<str>,
     },
+}
+
+/// What a failed stage request was doing, so the error does not blame an upload for a failed existence check.
+#[cfg(feature = "put")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StageOperation {
+    Upload,
+    ExistenceCheck,
 }
 
 #[derive(Debug)]
@@ -159,6 +170,31 @@ pub(crate) enum IoError {
         size: u64,
         limit: u64,
     },
+    /// Two selected files would be uploaded under the same target name.
+    DuplicateTarget {
+        target: Box<str>,
+        first: Box<str>,
+        second: Box<str>,
+    },
+    /// A glob pattern matched no files.
+    NoMatch { pattern: Box<str> },
+    InvalidPattern {
+        pattern: Box<str>,
+        message: Box<str>,
+    },
+    /// The statement's path names something other than a file, such as a directory or `/`.
+    NotAFile { path: Box<str> },
+    /// The file is compressed in a format Snowflake cannot ingest.
+    UnsupportedCompression {
+        path: Box<str>,
+        compression: &'static str,
+    },
+    Compress {
+        path: Box<str>,
+        source: std::io::Error,
+    },
+    /// Writing to a local stage failed; such stages exist only in tests.
+    #[cfg(test)]
     StageWrite {
         path: Box<str>,
         source: std::io::Error,
@@ -168,4 +204,7 @@ pub(crate) enum IoError {
 #[derive(Debug)]
 pub(crate) enum InternalError {
     FutureJoin(JoinError),
+    /// The operating system's random number generator, needed for per-file encryption keys, failed.
+    #[cfg(feature = "put")]
+    RandomUnavailable(getrandom::Error),
 }

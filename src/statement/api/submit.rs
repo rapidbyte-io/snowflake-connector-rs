@@ -10,6 +10,7 @@ use crate::{
     error::{NetworkError, TimeoutError, classify_request_error},
     statement::{
         StatementParts,
+        sql::skip_leading_comments,
         wire::{
             request::WireQueryBody,
             response::{WireQueryResponse, parse_query_response},
@@ -102,11 +103,15 @@ fn accept_for(sql: &str) -> &'static str {
 /// Whether the statement is a `PUT` or `GET` file transfer.
 ///
 /// Only the leading keyword counts, as in the other drivers: a statement that merely mentions those words, such as
-/// `SELECT GET_PATH(v, 'a')`, must not be misread as a transfer.
+/// `SELECT GET_PATH(v, 'a')`, must not be misread as a transfer. Leading comments are skipped first, so a tagged
+/// `/* job */ PUT ...` is still recognised.
 fn is_file_transfer(sql: &str) -> bool {
-    sql.split_whitespace().next().is_some_and(|keyword| {
-        keyword.eq_ignore_ascii_case("PUT") || keyword.eq_ignore_ascii_case("GET")
-    })
+    skip_leading_comments(sql)
+        .split_whitespace()
+        .next()
+        .is_some_and(|keyword| {
+            keyword.eq_ignore_ascii_case("PUT") || keyword.eq_ignore_ascii_case("GET")
+        })
 }
 
 #[cfg(test)]
@@ -214,6 +219,8 @@ mod tests {
             "PUT file:///tmp/a.csv @stage",
             "put file:///tmp/a.csv @stage",
             "  GET @stage file:///tmp/out/",
+            "/* job=nightly */ PUT file:///tmp/a.csv @stage",
+            "-- upload\nPUT file:///tmp/a.csv @stage",
         ] {
             assert_eq!(accept_for(sql), "application/json", "sql: {sql}");
         }

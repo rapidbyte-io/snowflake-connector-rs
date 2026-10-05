@@ -9,7 +9,10 @@ use aes::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-use crate::{error::ProtocolError, statement::wire::put::WireEncryptionMaterial};
+use crate::{
+    error::{InternalError, ProtocolError, QueryScopedRepr},
+    statement::wire::put::WireEncryptionMaterial,
+};
 
 /// AES block size in bytes; also the initialisation-vector length.
 const BLOCK_SIZE: usize = 16;
@@ -17,6 +20,11 @@ const BLOCK_SIZE: usize = 16;
 /// A file encrypted for a client-side-encrypted stage, plus the metadata Snowflake needs to decrypt it.
 pub(super) struct EncryptedFile {
     pub(super) ciphertext: Vec<u8>,
+    pub(super) metadata: EncryptionMetadata,
+}
+
+/// What a stage stores beside an encrypted object so Snowflake can decrypt it.
+pub(super) struct EncryptionMetadata {
     /// The per-file key, itself encrypted under the query-stage master key.
     pub(super) wrapped_key_b64: String,
     pub(super) iv_b64: String,
@@ -25,12 +33,21 @@ pub(super) struct EncryptedFile {
 
 impl fmt::Debug for EncryptedFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The wrapped key and the file contents are secret; only their shape is safe to print.
+        // The file contents are secret; only their size is safe to print.
         f.debug_struct("EncryptedFile")
             .field(
                 "ciphertext",
                 &format_args!("<{} bytes>", self.ciphertext.len()),
             )
+            .field("metadata", &self.metadata)
+            .finish()
+    }
+}
+
+impl fmt::Debug for EncryptionMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The wrapped key is secret; the IV and descriptor are stored in the clear anyway.
+        f.debug_struct("EncryptionMetadata")
             .field("wrapped_key_b64", &"<redacted>")
             .field("iv_b64", &self.iv_b64)
             .field("matdesc", &self.matdesc)
@@ -46,7 +63,7 @@ impl fmt::Debug for EncryptedFile {
 pub(super) fn encrypt_file(
     material: &WireEncryptionMaterial,
     plaintext: &[u8],
-) -> std::result::Result<EncryptedFile, ProtocolError> {
+) -> std::result::Result<EncryptedFile, QueryScopedRepr> {
     let master_key = decode_master_key(&material.query_stage_master_key)?;
 
     // The per-file key matches the master key's length, so a 16-byte master key means AES-128 all the way through.
@@ -60,9 +77,11 @@ pub(super) fn encrypt_file(
 
     Ok(EncryptedFile {
         ciphertext,
-        wrapped_key_b64: STANDARD.encode(wrapped_key),
-        iv_b64: STANDARD.encode(iv),
-        matdesc: matdesc(material, master_key.len()),
+        metadata: EncryptionMetadata {
+            wrapped_key_b64: STANDARD.encode(wrapped_key),
+            iv_b64: STANDARD.encode(iv),
+            matdesc: matdesc(material, master_key.len()),
+        },
     })
 }
 
@@ -100,13 +119,8 @@ fn matdesc(material: &WireEncryptionMaterial, key_len: usize) -> String {
     descriptor.to_string()
 }
 
-fn fill_random(buffer: &mut [u8]) -> std::result::Result<(), ProtocolError> {
-    getrandom::fill(buffer).map_err(|_| {
-        ProtocolError::invalid_field(
-            "data.encryptionMaterial",
-            "the system random number generator is unavailable",
-        )
-    })
+fn fill_random(buffer: &mut [u8]) -> std::result::Result<(), InternalError> {
+    getrandom::fill(buffer).map_err(InternalError::RandomUnavailable)
 }
 
 /// AES-CBC encrypt with PKCS#7 padding, dispatching on the key length at runtime.
@@ -183,7 +197,7 @@ mod tests {
     use aes::cipher::{BlockCipherDecrypt, BlockModeDecrypt};
 
     use super::*;
-    use crate::{Error, ErrorKind};
+    use crate::{Error, ErrorKind, error::with_optional_query_id};
 
     /// The 16-byte master key used by the reference drivers' own test fixtures.
     const MASTER_KEY_B64: &str = "abCdEFO0upIT36dAxGsa0w==";
@@ -279,10 +293,12 @@ mod tests {
         let plaintext = b"id,value\n1,hello\n2,world\n";
         let encrypted = encrypt_file(&material(), plaintext).unwrap();
 
-        let wrapped = STANDARD.decode(&encrypted.wrapped_key_b64).unwrap();
+        let wrapped = STANDARD
+            .decode(&encrypted.metadata.wrapped_key_b64)
+            .unwrap();
         let file_key = decrypt_ecb(&master_key(), &wrapped);
         let iv: [u8; BLOCK_SIZE] = STANDARD
-            .decode(&encrypted.iv_b64)
+            .decode(&encrypted.metadata.iv_b64)
             .unwrap()
             .try_into()
             .expect("the iv is one block");
@@ -298,8 +314,11 @@ mod tests {
         let first = encrypt_file(&material(), b"same bytes").unwrap();
         let second = encrypt_file(&material(), b"same bytes").unwrap();
 
-        assert_ne!(first.iv_b64, second.iv_b64);
-        assert_ne!(first.wrapped_key_b64, second.wrapped_key_b64);
+        assert_ne!(first.metadata.iv_b64, second.metadata.iv_b64);
+        assert_ne!(
+            first.metadata.wrapped_key_b64,
+            second.metadata.wrapped_key_b64
+        );
         assert_ne!(first.ciphertext, second.ciphertext);
     }
 
@@ -308,7 +327,7 @@ mod tests {
         let encrypted = encrypt_file(&material(), b"x").unwrap();
 
         assert_eq!(
-            encrypted.matdesc,
+            encrypted.metadata.matdesc,
             r#"{"keySize":"128","queryId":"01b2c3d4-0000-1111-0000-abcdef012345","smkId":"92019681909886"}"#
         );
     }
@@ -321,7 +340,7 @@ mod tests {
             smk_id: 1,
         };
 
-        let error: Error = encrypt_file(&material, b"x").unwrap_err().into();
+        let error: Error = with_optional_query_id(encrypt_file(&material, b"x").unwrap_err(), None);
         assert_eq!(error.kind(), ErrorKind::Protocol);
         assert!(error.to_string().contains("valid base64"));
     }
@@ -334,7 +353,7 @@ mod tests {
             smk_id: 1,
         };
 
-        let error: Error = encrypt_file(&material, b"x").unwrap_err().into();
+        let error: Error = with_optional_query_id(encrypt_file(&material, b"x").unwrap_err(), None);
         assert_eq!(error.kind(), ErrorKind::Protocol);
         assert!(error.to_string().contains("got 7 bytes"));
     }

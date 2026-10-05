@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    api::{QueryApiClient, QueryResponseDeadline},
+    api::{PreparedSubmit, QueryApiClient, QueryResponseDeadline},
     cancel::{QueryControl, SubmissionDecision},
     manifest::ResultManifest,
     wire::response::{
@@ -72,37 +72,11 @@ impl StatementExecutor {
             }
         };
 
-        let mut response = self.api.send_prepared_submit(prepared, deadline).await?;
-        if let Some(data) = response.data.as_ref() {
-            guard.record_query_id(Arc::clone(&data.query_id));
-        }
-
-        let response_code = response.code.as_deref();
-        if response_code == Some(QUERY_IN_PROGRESS_ASYNC_CODE)
-            || response_code == Some(QUERY_IN_PROGRESS_CODE)
-        {
-            let Some(data) = response.data.take() else {
-                return Err(with_optional_query_id(
-                    ProtocolError::missing_field("data"),
-                    control.query_id(),
-                ));
-            };
-            let Some(result_url) = data.get_result_url else {
-                return Err(with_optional_query_id(
-                    ProtocolError::no_polling_url(),
-                    control.query_id(),
-                ));
-            };
-
-            response = self
-                .api
-                .poll_async_results(&result_url, deadline, Arc::clone(&data.query_id))
-                .await
-                .map_err(Error::from)?;
-            if let Some(data) = response.data.as_ref() {
-                guard.record_query_id(Arc::clone(&data.query_id));
-            }
-        }
+        let response = self
+            .submit_and_wait(prepared, deadline, |query_id| {
+                guard.record_query_id(Arc::clone(query_id));
+            })
+            .await?;
 
         // Mark terminality before building the local result manifest. Local schema/manifest failures do not make a
         // completed server-side query look ambiguous.
@@ -110,24 +84,75 @@ impl StatementExecutor {
         // A file-transfer command is terminal here too: the server-side statement really has completed, and the
         // transfer that follows is client-side work.
         guard.mark_terminal();
-        let mut data = self.classify_response(response, &control)?;
+        let mut data =
+            self.classify_response(response, control.query_id(), control.cancel_intent())?;
         match data.command.take() {
             None => self.build_result_set(data).map_err(Error::from),
             Some(command) => self.execute_command(command, data, &parts, &control).await,
         }
     }
 
+    /// Send a prepared submit and follow an in-progress answer through to the statement's terminal response.
+    ///
+    /// `record` sees each query id as soon as the server reveals it, so the caller can make the statement cancellable
+    /// before it finishes.
+    async fn submit_and_wait(
+        &self,
+        prepared: PreparedSubmit,
+        deadline: QueryResponseDeadline,
+        mut record: impl FnMut(&Arc<str>),
+    ) -> Result<WireQueryResponse> {
+        let mut response = self.api.send_prepared_submit(prepared, deadline).await?;
+        let query_id = response
+            .data
+            .as_ref()
+            .map(|data| Arc::clone(&data.query_id));
+        if let Some(query_id) = &query_id {
+            record(query_id);
+        }
+
+        let response_code = response.code.as_deref();
+        if response_code != Some(QUERY_IN_PROGRESS_ASYNC_CODE)
+            && response_code != Some(QUERY_IN_PROGRESS_CODE)
+        {
+            return Ok(response);
+        }
+
+        let Some(data) = response.data.take() else {
+            return Err(with_optional_query_id(
+                ProtocolError::missing_field("data"),
+                query_id,
+            ));
+        };
+        let Some(result_url) = data.get_result_url else {
+            return Err(with_optional_query_id(
+                ProtocolError::no_polling_url(),
+                query_id,
+            ));
+        };
+
+        let response = self
+            .api
+            .poll_async_results(&result_url, deadline, Arc::clone(&data.query_id))
+            .await
+            .map_err(Error::from)?;
+        if let Some(data) = response.data.as_ref() {
+            record(&data.query_id);
+        }
+        Ok(response)
+    }
+
     /// Validate a terminal response and take ownership of its `data` payload.
     ///
     /// Every failure classification lives here, so both the ordinary result path and the file-transfer path see an
-    /// already-validated payload.
+    /// already-validated payload. Failures are stamped with `query_id`.
     fn classify_response(
         &self,
         response: WireQueryResponse,
-        control: &QueryControl,
+        query_id: Option<Arc<str>>,
+        cancel_intent: bool,
     ) -> Result<WireQueryData> {
-        let query_id = control.query_id();
-        if control.cancel_intent() && response.is_cancellation_marker() {
+        if cancel_intent && response.is_cancellation_marker() {
             return Err(with_optional_query_id(
                 CancelledError::new(
                     response.code.clone(),
@@ -197,8 +222,9 @@ impl StatementExecutor {
     /// # Cancellation safety
     ///
     /// The server-side statement has already completed by the time this runs, so
-    /// [`QueryCanceller`](crate::QueryCanceller) cannot stop an upload in flight, and dropping this future may leave a
-    /// partially written object in the stage.
+    /// [`QueryCanceller`](crate::QueryCanceller) cannot stop an upload in flight. Each file is written with a single
+    /// request that the storage backend applies atomically, so dropping this future never leaves a partial object,
+    /// but it can leave some of a glob's files uploaded and the rest not.
     #[cfg(feature = "put")]
     async fn execute_command(
         self,
@@ -230,10 +256,53 @@ impl StatementExecutor {
             transfer,
             &self.chunk_http,
             &self.runtime.blocking_parse_limiter(),
+            || self.reissue_transfer(parts, control),
         )
         .await?;
 
         self.build_result_set(uploaded).map_err(Error::from)
+    }
+
+    /// Execute the `PUT` again, for the fresh stage credentials in its response.
+    ///
+    /// Stage credentials are short-lived and a long run of uploads can outlast them. The reference drivers recover the
+    /// same way: the statement is re-issued as a new server-side query, which transfers nothing by itself, and only
+    /// the credentials are taken from its response.
+    #[cfg(feature = "put")]
+    async fn reissue_transfer(
+        &self,
+        parts: &StatementParts,
+        control: &QueryControl,
+    ) -> Result<super::wire::put::WireTransferPayload> {
+        use super::wire::response::UPLOAD_COMMAND;
+
+        let deadline = QueryResponseDeadline::new(self.query_response_timeout);
+        let prepared = self
+            .api
+            .prepare_submit(parts, &uuid::Uuid::new_v4().to_string())?;
+
+        // The re-issued statement is a query of its own, so its failures carry its id rather than the original's.
+        let mut reissued_query_id = None;
+        let response = self
+            .submit_and_wait(prepared, deadline, |query_id| {
+                reissued_query_id = Some(Arc::clone(query_id));
+            })
+            .await?;
+
+        let data = self.classify_response(response, reissued_query_id, control.cancel_intent())?;
+        let query_id = Some(Arc::clone(&data.query_id));
+        if data.command.as_deref() != Some(UPLOAD_COMMAND) {
+            return Err(with_optional_query_id(
+                ProtocolError::invalid_field(
+                    "data.command",
+                    "re-issuing the PUT for fresh stage credentials did not return an upload",
+                ),
+                query_id,
+            ));
+        }
+        data.transfer.ok_or_else(|| {
+            with_optional_query_id(ProtocolError::missing_field("data.stageInfo"), query_id)
+        })
     }
 
     fn build_result_set(self, data: WireQueryData) -> QueryScopedResult<ResultCursor> {

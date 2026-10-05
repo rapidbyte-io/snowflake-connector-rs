@@ -4,7 +4,7 @@ use std::{
 };
 
 #[cfg(feature = "put")]
-use super::repr::IoError;
+use super::repr::{IoError, StageOperation};
 use super::{
     Error,
     repr::{
@@ -66,13 +66,22 @@ impl Display for Error {
             #[cfg(feature = "put")]
             Repr::Network {
                 error:
-                    NetworkError::StageUpload {
+                    NetworkError::StageRequest {
+                        operation,
+                        object,
                         status,
                         body_preview,
                     },
                 ..
             } => {
-                write!(f, "stage upload failed with HTTP {status}: {body_preview}")
+                let operation = match operation {
+                    StageOperation::Upload => "upload of",
+                    StageOperation::ExistenceCheck => "existence check for",
+                };
+                write!(
+                    f,
+                    "stage {operation} {object} failed with HTTP {status}: {body_preview}"
+                )
             }
             Repr::Server(ServerError {
                 code,
@@ -206,25 +215,14 @@ impl Display for Error {
                 error: InternalError::FutureJoin(_source),
                 ..
             } => f.write_str("future join error"),
+            #[cfg(feature = "put")]
+            Repr::Internal {
+                error: InternalError::RandomUnavailable(_source),
+                ..
+            } => f.write_str("the system random number generator is unavailable"),
             Repr::BindEncode { message, .. } => write!(f, "bind encode error: {message}"),
             #[cfg(feature = "put")]
-            Repr::Io {
-                error: IoError::FileRead { path, .. },
-                ..
-            } => write!(f, "failed to read local file {path}"),
-            #[cfg(feature = "put")]
-            Repr::Io {
-                error: IoError::FileTooLarge { path, size, limit },
-                ..
-            } => write!(
-                f,
-                "local file {path} is {size} bytes, above the {limit} byte upload limit"
-            ),
-            #[cfg(feature = "put")]
-            Repr::Io {
-                error: IoError::StageWrite { path, .. },
-                ..
-            } => write!(f, "failed to write staged file {path}"),
+            Repr::Io { error, .. } => Display::fmt(error, f),
             Repr::Other(message) => write!(f, "snowflake connector error: {message}"),
             Repr::Schema(error) => Display::fmt(error, f),
             Repr::CellDecode(error) => Display::fmt(error, f),
@@ -286,8 +284,10 @@ impl StdError for Error {
                 ..
             } => Some(source),
             #[cfg(feature = "put")]
-            Repr::Io {
-                error: IoError::FileRead { source, .. } | IoError::StageWrite { source, .. },
+            Repr::Io { error, .. } => error.source(),
+            #[cfg(feature = "put")]
+            Repr::Internal {
+                error: InternalError::RandomUnavailable(source),
                 ..
             } => Some(source),
             Repr::BindEncode {
@@ -303,6 +303,56 @@ impl StdError for Error {
             Repr::CustomPlan(error) => StdError::source(error),
             Repr::RowConversion(error) => StdError::source(error),
             _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "put")]
+impl Display for IoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FileRead { path, .. } => write!(f, "failed to read local file {path}"),
+            Self::FileTooLarge { path, size, limit } => write!(
+                f,
+                "local file {path} is {size} bytes, above the {limit} byte upload limit"
+            ),
+            Self::DuplicateTarget {
+                target,
+                first,
+                second,
+            } => write!(
+                f,
+                "local files {first} and {second} would both be uploaded as {target}"
+            ),
+            Self::NoMatch { pattern } => write!(f, "no local files match {pattern}"),
+            Self::InvalidPattern { pattern, message } => {
+                write!(f, "invalid local file pattern {pattern}: {message}")
+            }
+            Self::NotAFile { path } => write!(f, "{path} does not name a local file"),
+            Self::UnsupportedCompression { path, compression } => write!(
+                f,
+                "local file {path} is {compression}-compressed, which Snowflake cannot ingest"
+            ),
+            Self::Compress { path, .. } => write!(f, "failed to compress {path}"),
+            #[cfg(test)]
+            Self::StageWrite { path, .. } => write!(f, "failed to write staged file {path}"),
+        }
+    }
+}
+
+#[cfg(feature = "put")]
+impl IoError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::FileRead { source, .. } | Self::Compress { source, .. } => Some(source),
+            #[cfg(test)]
+            Self::StageWrite { source, .. } => Some(source),
+            Self::FileTooLarge { .. }
+            | Self::DuplicateTarget { .. }
+            | Self::NoMatch { .. }
+            | Self::InvalidPattern { .. }
+            | Self::NotAFile { .. }
+            | Self::UnsupportedCompression { .. } => None,
         }
     }
 }

@@ -69,6 +69,9 @@ aes = { version = "0.9", optional = true }
 cbc = { version = "0.2", optional = true, features = [
     "alloc",
 ] }
+futures-util = { version = "0.3", optional = true, default-features = false, features = [
+    "alloc",
+] }
 getrandom = { version = "0.4", optional = true }
 glob = { version = "0.3", optional = true }
 
@@ -128,6 +131,7 @@ pkcs8-3des = [
 put = [
     "dep:aes",
     "dep:cbc",
+    "dep:futures-util",
     "dep:getrandom",
     "dep:glob",
     "dep:sha2",

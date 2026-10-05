@@ -2,15 +2,28 @@ use std::io::Write as _;
 
 use flate2::{Compression, write::GzEncoder};
 
-use crate::{error::ProtocolError, statement::wire::put::AUTO_DETECT};
+use crate::{
+    error::{IoError, ProtocolError, QueryScopedRepr},
+    statement::wire::put::AUTO_DETECT,
+};
 
 /// Reported when a file carries no compression at all.
 pub(super) const NONE: &str = "NONE";
+
+/// How many leading bytes of a file [`plan`] needs to recognise a compression by its magic number.
+pub(super) const SNIFF_BYTES: usize = 8;
+
+/// Extensions naming a text format. Such a file is plain text whatever its first bytes are: a CSV whose header row
+/// starts `ORCID` or `BZh` must not be mistaken for ORC or bzip2 and uploaded uncompressed.
+const TEXT_EXTENSIONS: &[&str] = &["csv", "tsv", "psv", "txt", "json", "jsonl", "ndjson", "xml"];
 
 /// A compression Snowflake can read directly, so a file already in this form is uploaded untouched.
 struct Recognized {
     /// The name reported in the `source_compression` result column.
     label: &'static str,
+    /// Other spellings `SOURCE_COMPRESSION` may arrive in, such as the documented `BZ2` for bzip2. The label itself
+    /// always matches too.
+    aliases: &'static [&'static str],
     extension: &'static str,
     magic: Option<&'static [u8]>,
     /// Snowflake cannot ingest these, so detecting one is a hard error rather than a passthrough.
@@ -18,12 +31,6 @@ struct Recognized {
     /// Whether the extension must match exactly. Only `.Z` needs it: `.z` is a different, unrelated suffix and must
     /// not be mistaken for a compression this connector then refuses to upload.
     exact_extension: bool,
-    /// The HTTP content coding, for the formats that are one.
-    ///
-    /// A storage backend may act on this — GCS transparently decompresses on read — so a backend that must not
-    /// re-interpret the object needs to know which formats it could. Container formats such as Parquet and ORC are
-    /// not content codings and no backend will touch them.
-    content_encoding: Option<&'static str>,
 }
 
 /// Gzip, named because it is also the format this connector produces when it compresses a file itself.
@@ -31,180 +38,216 @@ struct Recognized {
 /// Every other entry below is anonymous data: the table is the only thing that reads it.
 const GZIP: Recognized = Recognized {
     label: "GZIP",
+    aliases: &["x-gzip"],
     extension: "gz",
     magic: Some(&[0x1f, 0x8b]),
     supported: true,
     exact_extension: false,
-    content_encoding: Some("gzip"),
 };
 
 const RECOGNIZED: &[Recognized] = &[
     GZIP,
     Recognized {
         label: "BZIP2",
+        aliases: &["bzip2", "x-bzip2", "x-bz2", "x-bzip", "bz2"],
         extension: "bz2",
         magic: Some(b"BZh"),
         supported: true,
         exact_extension: false,
-        content_encoding: None,
     },
     Recognized {
         label: "ZSTD",
+        aliases: &["x-zstd"],
         extension: "zst",
         magic: Some(&[0x28, 0xb5, 0x2f, 0xfd]),
         supported: true,
         exact_extension: false,
-        content_encoding: Some("zstd"),
     },
     Recognized {
         label: "BROTLI",
+        aliases: &["br", "x-br"],
         extension: "br",
         magic: None,
         supported: true,
         exact_extension: false,
-        content_encoding: Some("br"),
     },
     Recognized {
         label: "PARQUET",
+        aliases: &[],
         extension: "parquet",
         magic: Some(b"PAR1"),
         supported: true,
         exact_extension: false,
-        content_encoding: None,
     },
     Recognized {
         label: "ORC",
+        aliases: &[],
         extension: "orc",
         magic: Some(b"ORC"),
         supported: true,
         exact_extension: false,
-        content_encoding: None,
     },
     Recognized {
         label: "DEFLATE",
+        aliases: &["zlib"],
         extension: "deflate",
         magic: None,
         supported: true,
         exact_extension: false,
-        content_encoding: Some("deflate"),
     },
     Recognized {
         label: "RAW_DEFLATE",
+        aliases: &[],
         extension: "raw_deflate",
         magic: None,
         supported: true,
         exact_extension: false,
-        content_encoding: None,
     },
     // Snowflake rejects these outright, so detecting one must fail rather than silently upload something unusable.
     Recognized {
         label: "LZIP",
+        aliases: &["x-lzip"],
         extension: "lz",
         magic: None,
         supported: false,
         exact_extension: false,
-        content_encoding: None,
     },
     Recognized {
         label: "LZMA",
+        aliases: &["x-lzma"],
         extension: "lzma",
         magic: None,
         supported: false,
         exact_extension: false,
-        content_encoding: None,
     },
     Recognized {
         label: "LZO",
+        aliases: &["x-lzo"],
         extension: "lzo",
         magic: None,
         supported: false,
         exact_extension: false,
-        content_encoding: None,
     },
     Recognized {
         label: "XZ",
+        aliases: &["x-xz"],
         extension: "xz",
         magic: Some(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]),
         supported: false,
         exact_extension: false,
-        content_encoding: None,
     },
     Recognized {
         label: "COMPRESS",
+        aliases: &["x-compress"],
         extension: "Z",
         magic: Some(&[0x1f, 0x9d]),
         supported: false,
         exact_extension: true,
-        content_encoding: None,
     },
 ];
 
-/// The bytes to upload, and how the result rows should describe them.
+/// What to do with a file before upload, and how the result rows should describe it.
+///
+/// Planning needs only the file's name and first [`SNIFF_BYTES`] bytes, so the target name is known before the file is
+/// read: with `OVERWRITE = FALSE` the stage is checked for that name first, and a file already there is skipped
+/// without being read in full.
+#[derive(Clone, Debug)]
+pub(super) struct CompressionPlan {
+    pub(super) dst_file_name: String,
+    pub(super) source_compression: &'static str,
+    pub(super) target_compression: &'static str,
+    gzip: bool,
+}
+
+impl CompressionPlan {
+    /// Produce the bytes to upload, consuming the file contents.
+    pub(super) fn apply(&self, data: Vec<u8>) -> std::result::Result<Vec<u8>, IoError> {
+        if self.gzip {
+            gzip(&data).map_err(|error| IoError::compress(self.dst_file_name.clone(), error))
+        } else {
+            Ok(data)
+        }
+    }
+}
+
+/// Decide whether to compress a file, from its name and leading bytes.
+///
+/// A file that is already compressed is uploaded byte for byte under its own name: recompressing it would waste work
+/// and hide the format from Snowflake. Only a plain file is gzipped, and only when the server asked for it.
+pub(super) fn plan(
+    file_name: &str,
+    source_compression: &str,
+    auto_compress: bool,
+    prefix: &[u8],
+) -> std::result::Result<CompressionPlan, QueryScopedRepr> {
+    if let Some(entry) = detect(file_name, source_compression, prefix)? {
+        return Ok(CompressionPlan {
+            dst_file_name: file_name.to_string(),
+            source_compression: entry.label,
+            target_compression: entry.label,
+            gzip: false,
+        });
+    }
+
+    if !auto_compress {
+        return Ok(CompressionPlan {
+            dst_file_name: file_name.to_string(),
+            source_compression: NONE,
+            target_compression: NONE,
+            gzip: false,
+        });
+    }
+
+    Ok(CompressionPlan {
+        dst_file_name: format!("{file_name}.gz"),
+        source_compression: NONE,
+        target_compression: GZIP.label,
+        gzip: true,
+    })
+}
+
+/// The bytes to upload together with their plan; a test convenience over [`plan`] and [`CompressionPlan::apply`].
+#[cfg(test)]
 pub(super) struct CompressionOutcome {
     pub(super) data: Vec<u8>,
     pub(super) dst_file_name: String,
     pub(super) source_compression: &'static str,
     pub(super) target_compression: &'static str,
-    /// The HTTP content coding of the bytes, if they have one.
-    ///
-    /// Set whether this connector compressed the file or it arrived already compressed: it describes the bytes, not
-    /// who produced them.
-    pub(super) content_encoding: Option<&'static str>,
 }
 
-/// Decide whether to compress a file, and do it.
-///
-/// A file that is already compressed is uploaded byte for byte under its own name: recompressing it would waste work
-/// and hide the format from Snowflake. Only a plain file is gzipped, and only when the server asked for it.
+#[cfg(test)]
 pub(super) fn prepare(
     file_name: &str,
     source_compression: &str,
     auto_compress: bool,
     data: Vec<u8>,
-) -> std::result::Result<CompressionOutcome, ProtocolError> {
-    let detected = detect(file_name, source_compression, &data)?;
-
-    if let Some(entry) = detected {
-        return Ok(CompressionOutcome {
-            data,
-            dst_file_name: file_name.to_string(),
-            source_compression: entry.label,
-            target_compression: entry.label,
-            content_encoding: entry.content_encoding,
-        });
-    }
-
-    if !auto_compress {
-        return Ok(CompressionOutcome {
-            data,
-            dst_file_name: file_name.to_string(),
-            source_compression: NONE,
-            target_compression: NONE,
-            content_encoding: None,
-        });
-    }
-
+) -> std::result::Result<CompressionOutcome, QueryScopedRepr> {
+    let plan = plan(file_name, source_compression, auto_compress, &data)?;
     Ok(CompressionOutcome {
-        data: gzip(&data)?,
-        dst_file_name: format!("{file_name}.gz"),
-        source_compression: NONE,
-        target_compression: GZIP.label,
-        content_encoding: GZIP.content_encoding,
+        data: plan.apply(data)?,
+        source_compression: plan.source_compression,
+        target_compression: plan.target_compression,
+        dst_file_name: plan.dst_file_name,
     })
 }
 
 /// Identify an existing compression, honouring the server's `sourceCompression` instruction.
+///
+/// An unusable compression is reported against whoever chose it: the statement's explicit `SOURCE_COMPRESSION` comes
+/// back from the server, while an auto-detected one is a property of the local file.
 fn detect(
     file_name: &str,
     source_compression: &str,
-    data: &[u8],
-) -> std::result::Result<Option<&'static Recognized>, ProtocolError> {
+    prefix: &[u8],
+) -> std::result::Result<Option<&'static Recognized>, QueryScopedRepr> {
     let requested = source_compression.trim().to_ascii_lowercase();
 
     if requested == AUTO_DETECT {
-        return match sniff(file_name, data) {
-            Some(entry) => reject_unsupported(entry).map(Some),
-            None => Ok(None),
+        return match sniff(file_name, prefix) {
+            Some(entry) if !entry.supported => {
+                Err(IoError::unsupported_compression(file_name, entry.label).into())
+            }
+            detected => Ok(detected),
         };
     }
 
@@ -215,58 +258,54 @@ fn detect(
 
     let entry = RECOGNIZED
         .iter()
-        .find(|entry| entry.label.eq_ignore_ascii_case(&requested))
+        .find(|entry| {
+            entry.label.eq_ignore_ascii_case(&requested)
+                || entry.aliases.contains(&requested.as_str())
+        })
+        .filter(|entry| entry.supported)
         .ok_or_else(|| {
             ProtocolError::invalid_field(
                 "data.sourceCompression",
                 format!("unsupported compression {source_compression}"),
             )
         })?;
-    reject_unsupported(entry).map(Some)
-}
-
-fn reject_unsupported(
-    entry: &'static Recognized,
-) -> std::result::Result<&'static Recognized, ProtocolError> {
-    if entry.supported {
-        Ok(entry)
-    } else {
-        Err(ProtocolError::invalid_field(
-            "data.sourceCompression",
-            format!(
-                "Snowflake cannot ingest {} files (.{})",
-                entry.label, entry.extension
-            ),
-        ))
-    }
+    Ok(Some(entry))
 }
 
 /// Guess a file's compression from its extension, then from its leading bytes.
-fn sniff(file_name: &str, data: &[u8]) -> Option<&'static Recognized> {
-    let extension = file_name.rsplit_once('.').map(|(_, extension)| extension);
-    if let Some(extension) = extension
-        && let Some(entry) = RECOGNIZED.iter().find(|entry| {
+///
+/// The leading bytes are only consulted when the name says nothing: a recognised compression extension decides
+/// outright, and a text extension rules compression out.
+fn sniff(file_name: &str, prefix: &[u8]) -> Option<&'static Recognized> {
+    if let Some((_, extension)) = file_name.rsplit_once('.') {
+        let by_extension = RECOGNIZED.iter().find(|entry| {
             if entry.exact_extension {
                 entry.extension == extension
             } else {
                 entry.extension.eq_ignore_ascii_case(extension)
             }
-        })
-    {
-        return Some(entry);
+        });
+        if by_extension.is_some() {
+            return by_extension;
+        }
+        if TEXT_EXTENSIONS
+            .iter()
+            .any(|text| text.eq_ignore_ascii_case(extension))
+        {
+            return None;
+        }
     }
 
     RECOGNIZED
         .iter()
-        .find(|entry| entry.magic.is_some_and(|magic| data.starts_with(magic)))
+        .find(|entry| entry.magic.is_some_and(|magic| prefix.starts_with(magic)))
 }
 
-fn gzip(data: &[u8]) -> std::result::Result<Vec<u8>, ProtocolError> {
+/// Gzip into memory. Writing to a `Vec` cannot fail, but the encoder's API is fallible, so the error is still carried.
+fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::with_capacity(data.len() / 2), Compression::default());
-    encoder
-        .write_all(data)
-        .and_then(|()| encoder.finish())
-        .map_err(ProtocolError::gzip_encode)
+    encoder.write_all(data)?;
+    encoder.finish()
 }
 
 #[cfg(test)]
@@ -276,7 +315,7 @@ mod tests {
     use flate2::bufread::GzDecoder;
 
     use super::*;
-    use crate::{Error, ErrorKind};
+    use crate::{Error, ErrorKind, error::with_optional_query_id};
 
     fn gunzip(data: &[u8]) -> Vec<u8> {
         let mut decoded = Vec::new();
@@ -343,62 +382,63 @@ mod tests {
     }
 
     #[test]
-    fn a_compression_snowflake_cannot_ingest_is_rejected() {
+    fn a_detected_compression_snowflake_cannot_ingest_is_a_local_file_error() {
         for (name, data) in [
             ("x.xz", b"\xfd7zXZ\x00".to_vec()),
             ("x.lzma", b"anything".to_vec()),
+            ("blob.bin", b"\xfd7zXZ\x00".to_vec()),
         ] {
-            let error: Error = prepare(name, AUTO_DETECT, true, data)
-                .err()
-                .expect("expected an error")
-                .into();
-            assert_eq!(error.kind(), ErrorKind::Protocol);
+            let error: Error = with_optional_query_id(
+                prepare(name, AUTO_DETECT, true, data)
+                    .err()
+                    .expect("expected an error"),
+                None,
+            );
+            assert_eq!(error.kind(), ErrorKind::Io, "for {name}");
             assert!(
-                error.to_string().contains("cannot ingest"),
+                error.to_string().contains("Snowflake cannot ingest"),
                 "unexpected message for {name}: {error}"
             );
         }
     }
 
     #[test]
-    fn an_unknown_explicit_source_compression_is_rejected() {
-        let error: Error = prepare("x.bin", "snappy", true, b"x".to_vec())
-            .err()
-            .expect("expected an error")
-            .into();
+    fn an_unknown_or_unsupported_explicit_source_compression_is_rejected() {
+        for requested in ["snappy", "xz"] {
+            let error: Error = with_optional_query_id(
+                prepare("x.bin", requested, true, b"x".to_vec())
+                    .err()
+                    .expect("expected an error"),
+                None,
+            );
 
-        assert_eq!(error.kind(), ErrorKind::Protocol);
-        assert!(error.to_string().contains("snappy"));
+            assert_eq!(error.kind(), ErrorKind::Protocol);
+            assert!(error.to_string().contains(requested));
+        }
     }
 
     #[test]
-    fn the_content_encoding_describes_the_bytes_not_who_produced_them() {
-        // A backend may need telling not to re-interpret an encoded object, and that is equally true whether this
-        // connector compressed the file or it arrived already compressed.
-        let compressed = prepare("data.csv", AUTO_DETECT, true, b"id\n1\n".to_vec()).unwrap();
-        assert_eq!(compressed.content_encoding, Some("gzip"));
+    fn the_documented_bz2_spelling_selects_bzip2() {
+        // `SOURCE_COMPRESSION = BZ2` is how Snowflake documents the option, not the BZIP2 label reported back.
+        for requested in ["bz2", "BZ2", "bzip2", "x-bzip2"] {
+            let outcome = prepare("a.csv.bz2", requested, true, b"BZh9".to_vec()).unwrap();
+            assert_eq!(outcome.source_compression, "BZIP2", "for {requested}");
+            assert_eq!(outcome.dst_file_name, "a.csv.bz2");
+        }
+    }
 
-        let passthrough =
-            prepare("data.csv.gz", AUTO_DETECT, true, b"\x1f\x8bdata".to_vec()).unwrap();
-        assert_eq!(
-            passthrough.content_encoding,
-            Some("gzip"),
-            "an already-gzipped file is still gzip-encoded"
-        );
-
-        // Gzip is not special here beyond being the one format this connector can produce.
-        let brotli = prepare("x.br", AUTO_DETECT, true, b"anything".to_vec()).unwrap();
-        assert_eq!(brotli.content_encoding, Some("br"));
-
-        let zstd = prepare("x.zst", AUTO_DETECT, true, b"\x28\xb5\x2f\xfd".to_vec()).unwrap();
-        assert_eq!(zstd.content_encoding, Some("zstd"));
-
-        // A container format is not a content coding, so no backend will transparently decode it.
-        let parquet = prepare("x.parquet", AUTO_DETECT, true, b"PAR1\x00".to_vec()).unwrap();
-        assert_eq!(parquet.content_encoding, None);
-
-        let plain = prepare("data.csv", AUTO_DETECT, false, b"id\n1\n".to_vec()).unwrap();
-        assert_eq!(plain.content_encoding, None);
+    #[test]
+    fn a_text_file_is_never_sniffed_as_compressed() {
+        // These headers begin with the ORC, bzip2 and Parquet magic numbers, all of which are printable text.
+        for (name, data) in [
+            ("ids.csv", b"ORCID,name\n".to_vec()),
+            ("codes.TSV", b"BZh\tvalue\n".to_vec()),
+            ("notes.txt", b"PAR1 notes\n".to_vec()),
+        ] {
+            let outcome = prepare(name, AUTO_DETECT, true, data).unwrap();
+            assert_eq!(outcome.source_compression, NONE, "for {name}");
+            assert_eq!(outcome.dst_file_name, format!("{name}.gz"));
+        }
     }
 
     #[test]

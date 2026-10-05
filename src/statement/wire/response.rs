@@ -85,6 +85,10 @@ struct BorrowedWireQueryData<'a> {
     #[cfg(feature = "put")]
     source_compression: Option<serde_json::Value>,
     #[cfg(feature = "put")]
+    overwrite: Option<serde_json::Value>,
+    #[cfg(feature = "put")]
+    parallel: Option<serde_json::Value>,
+    #[cfg(feature = "put")]
     stage_info: Option<serde_json::Value>,
     #[cfg(feature = "put")]
     encryption_material: Option<serde_json::Value>,
@@ -133,6 +137,8 @@ pub(crate) fn parse_query_response(body: Bytes) -> Result<WireQueryResponse, Pro
                         src_locations: d.src_locations,
                         auto_compress: d.auto_compress,
                         source_compression: d.source_compression,
+                        overwrite: d.overwrite,
+                        parallel: d.parallel,
                         stage_info: d.stage_info,
                         encryption_material: d.encryption_material,
                     },

@@ -9,7 +9,10 @@ const DEFAULT_SUFFIX: &str = "core.windows.net";
 
 /// An Azure Blob Storage stage reached with a shared-access-signature token.
 pub(in crate::statement::put) struct AzureStage {
-    url_prefix: String,
+    /// The container URL, without a trailing slash.
+    container_url: String,
+    /// The stage's key prefix, empty or ending in `/`.
+    prefix: String,
     /// The SAS query string, without its leading `?`.
     sas_token: String,
 }
@@ -35,7 +38,8 @@ impl AzureStage {
             .unwrap_or(DEFAULT_SUFFIX);
 
         Ok(Self {
-            url_prefix: format!("https://{account}.blob.{suffix}/{container}/{prefix}"),
+            container_url: format!("https://{account}.blob.{suffix}/{container}"),
+            prefix,
             sas_token: sas_token.trim_start_matches('?').to_string(),
         })
     }
@@ -43,12 +47,13 @@ impl AzureStage {
     fn object_url(&self, file_name: &str) -> std::result::Result<Url, ProtocolError> {
         // The SAS token is attached after parsing, never before: a parse failure renders the URL it was given into
         // the error message, which would put the token in the caller's logs.
-        let mut url = parse_stage_url(&format!("{}{}", self.url_prefix, encode_path(file_name)))?;
+        let key = format!("{}{file_name}", self.prefix);
+        let mut url = parse_stage_url(&format!("{}/{}", self.container_url, encode_path(&key)))?;
         url.set_query(Some(&self.sas_token));
         Ok(url)
     }
 
-    pub(in crate::statement::put) fn build_request(
+    pub(in crate::statement::put) fn build_put(
         &self,
         http: &reqwest::Client,
         object: &UploadObject<'_>,
@@ -69,11 +74,22 @@ impl AzureStage {
 
         Ok(request.body(object.body.clone()))
     }
+
+    pub(in crate::statement::put) fn build_head(
+        &self,
+        http: &reqwest::Client,
+        file_name: &str,
+    ) -> std::result::Result<RequestBuilder, ProtocolError> {
+        // As for the upload, the SAS query string is the whole of the authentication.
+        Ok(http.request(Method::HEAD, self.object_url(file_name)?))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{super::EncryptedFile, *};
+    use bytes::Bytes;
+
+    use super::{super::EncryptionMetadata, *};
     use crate::{Error, ErrorKind, statement::put::stage::tests::stage_info};
 
     fn azure_info(location: &str) -> WireStageInfo {
@@ -142,22 +158,20 @@ mod tests {
     #[test]
     fn the_blob_request_marks_the_type_and_carries_the_encryption_envelope() {
         let stage = AzureStage::new(&azure_info("container/prefix/")).unwrap();
-        let encrypted = EncryptedFile {
-            ciphertext: Vec::new(),
+        let encrypted = EncryptionMetadata {
             wrapped_key_b64: "d3JhcHBlZA==".to_string(),
             iv_b64: "aXY=".to_string(),
             matdesc: r#"{"queryId":"q1"}"#.to_string(),
         };
 
         let request = stage
-            .build_request(
+            .build_put(
                 &reqwest::Client::new(),
                 &UploadObject {
                     file_name: "data.csv.gz",
-                    body: b"ciphertext".to_vec(),
+                    body: Bytes::from_static(b"ciphertext"),
                     digest_b64: "ZGlnZXN0",
                     encryption: Some(&encrypted),
-                    content_encoding: Some("gzip"),
                 },
             )
             .unwrap()
@@ -183,6 +197,21 @@ mod tests {
     }
 
     #[test]
+    fn an_existence_check_is_a_head_authenticated_by_the_sas_token() {
+        let stage = AzureStage::new(&azure_info("container/prefix/")).unwrap();
+        let request = stage
+            .build_head(&reqwest::Client::new(), "data.csv.gz")
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(request.method(), Method::HEAD);
+        assert_eq!(request.url().path(), "/container/prefix/data.csv.gz");
+        assert_eq!(request.url().query(), Some("sig=abc&se=2026"));
+        assert!(!request.headers().contains_key("authorization"));
+    }
+
+    #[test]
     fn a_file_name_with_url_syntax_is_percent_encoded_into_the_path() {
         let stage = AzureStage::new(&azure_info("container/")).unwrap();
 
@@ -191,6 +220,18 @@ mod tests {
         assert_eq!(url.path(), "/container/odd%20name%3Fv%3D1%23frag.csv");
         // The SAS token must remain the whole query, not be merged with the file name.
         assert_eq!(url.query(), Some("sig=abc&se=2026"));
+    }
+
+    #[test]
+    fn a_stage_prefix_with_url_syntax_is_percent_encoded_too() {
+        let stage = AzureStage::new(&azure_info("container/batch #1/100%/")).unwrap();
+
+        let url = stage.object_url("a.csv.gz").unwrap();
+
+        assert_eq!(url.path(), "/container/batch%20%231/100%25/a.csv.gz");
+        // The SAS token must remain the whole query, and nothing in the prefix may start a fragment.
+        assert_eq!(url.query(), Some("sig=abc&se=2026"));
+        assert_eq!(url.fragment(), None);
     }
 
     #[test]

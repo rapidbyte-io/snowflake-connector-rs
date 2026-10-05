@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::{ApiContext, session::SessionAuth};
 
 pub(crate) use deadline::QueryResponseDeadline;
+pub(crate) use submit::PreparedSubmit;
 
 #[derive(Clone)]
 pub(crate) struct QueryApiClient {

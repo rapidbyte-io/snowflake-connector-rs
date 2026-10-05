@@ -1,36 +1,60 @@
 mod azure;
 mod gcs;
+#[cfg(test)]
 mod local;
 mod s3;
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use reqwest::{RequestBuilder, StatusCode, Url};
 use tokio::time::sleep;
 
 use crate::{
-    error::{NetworkError, ProtocolError, QueryScopedRepr, TimeoutError},
+    error::{NetworkError, ProtocolError, QueryScopedRepr, StageOperation, TimeoutError},
     statement::wire::put::WireStageInfo,
 };
 
-use super::crypto::EncryptedFile;
+use super::crypto::EncryptionMetadata;
 
 const MAX_RETRIES: usize = 5;
 const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(16);
-/// Per-attempt ceiling. The chunk downloader has none, which is tolerable for an idempotent `GET` but not for an
-/// upload that could otherwise hang forever.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// Per-attempt allowance for connection setup and the storage service's own latency, before any body is counted.
+///
+/// The chunk downloader has no timeout at all, which is tolerable for an idempotent `GET` but not for an upload that
+/// could otherwise hang forever.
+const BASE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// The slowest sustained upload rate an attempt is given time for, about 2 Mbit/s.
+///
+/// A fixed ceiling would make a large file on a slow link time out on every attempt, so the allowance grows with the
+/// body instead.
+const MIN_UPLOAD_BYTES_PER_SEC: u64 = 256 * 1024;
 
 /// One file, ready to be written to a stage.
 pub(super) struct UploadObject<'a> {
     pub(super) file_name: &'a str,
-    pub(super) body: Vec<u8>,
+    /// Shared rather than owned, so the per-attempt copy a retry needs is a reference count, not the whole file.
+    pub(super) body: Bytes,
     /// Base64 SHA-256 of the bytes as they were before encryption.
     pub(super) digest_b64: &'a str,
-    pub(super) encryption: Option<&'a EncryptedFile>,
-    /// The HTTP content coding of `body`, if it has one.
-    pub(super) content_encoding: Option<&'a str>,
+    pub(super) encryption: Option<&'a EncryptionMetadata>,
+}
+
+/// Why a request to the stage failed.
+#[derive(Debug)]
+pub(super) enum StageError {
+    /// The storage backend rejected the stage credentials as expired. Re-issuing the statement yields fresh ones.
+    CredentialsExpired(QueryScopedRepr),
+    Failed(QueryScopedRepr),
+}
+
+impl From<StageError> for QueryScopedRepr {
+    fn from(error: StageError) -> Self {
+        match error {
+            StageError::CredentialsExpired(error) | StageError::Failed(error) => error,
+        }
+    }
 }
 
 /// The storage backend behind a stage.
@@ -41,6 +65,7 @@ pub(super) enum StageClient {
     S3(s3::S3Stage),
     Azure(azure::AzureStage),
     Gcs(gcs::GcsStage),
+    #[cfg(test)]
     Local(local::LocalStage),
 }
 
@@ -52,7 +77,15 @@ impl StageClient {
             "S3" | "AWS" => s3::S3Stage::new(info).map(Self::S3),
             "AZURE" => azure::AzureStage::new(info).map(Self::Azure),
             "GCS" => gcs::GcsStage::new(info).map(Self::Gcs),
+            #[cfg(test)]
             "LOCAL_FS" => Ok(Self::Local(local::LocalStage::new(info))),
+            // Only Snowflake's internal test deployments answer with a local stage, and honouring one would let the
+            // server pick a directory on this machine to write into.
+            #[cfg(not(test))]
+            "LOCAL_FS" => Err(ProtocolError::invalid_field(
+                "data.stageInfo.locationType",
+                "LOCAL_FS stages are not supported",
+            )),
             other => Err(ProtocolError::invalid_field(
                 "data.stageInfo.locationType",
                 format!("unsupported stage backend {other}"),
@@ -60,88 +93,193 @@ impl StageClient {
         }
     }
 
+    /// Whether the stage already holds an object under `file_name`.
+    pub(super) async fn exists(
+        &self,
+        http: &reqwest::Client,
+        file_name: &str,
+    ) -> std::result::Result<bool, StageError> {
+        #[cfg(test)]
+        if let Self::Local(stage) = self {
+            return Ok(stage.exists(file_name).await);
+        }
+
+        let status = self
+            .send_with_retry(
+                StageOperation::ExistenceCheck,
+                file_name,
+                || self.build_head(http, file_name),
+                BASE_REQUEST_TIMEOUT,
+                |status| status.is_success() || status == StatusCode::NOT_FOUND,
+            )
+            .await?;
+        Ok(status.is_success())
+    }
+
     pub(super) async fn upload(
         &self,
         http: &reqwest::Client,
         object: UploadObject<'_>,
-    ) -> std::result::Result<(), QueryScopedRepr> {
+    ) -> std::result::Result<(), StageError> {
+        #[cfg(test)]
         if let Self::Local(stage) = self {
-            return stage.write(&object).map_err(QueryScopedRepr::from);
+            return stage
+                .write(&object)
+                .await
+                .map_err(|error| StageError::Failed(error.into()));
         }
 
         // The request is rebuilt for every attempt rather than cloned, so a retried S3 upload is re-signed with a
         // fresh `x-amz-date` instead of replaying a signature that is drifting towards expiry.
-        send_with_retry(|| self.build_request(http, &object)).await
+        self.send_with_retry(
+            StageOperation::Upload,
+            object.file_name,
+            || self.build_put(http, &object),
+            upload_timeout(object.body.len()),
+            |status| status.is_success(),
+        )
+        .await
+        .map(drop)
     }
 
-    fn build_request(
+    fn build_put(
         &self,
         http: &reqwest::Client,
         object: &UploadObject<'_>,
     ) -> std::result::Result<RequestBuilder, ProtocolError> {
         match self {
-            Self::S3(stage) => stage.build_request(http, object),
-            Self::Azure(stage) => stage.build_request(http, object),
-            Self::Gcs(stage) => stage.build_request(http, object),
-            Self::Local(_) => Err(ProtocolError::invalid_field(
-                "data.stageInfo.locationType",
-                "a local stage is written directly, not over HTTP",
-            )),
+            Self::S3(stage) => stage.build_put(http, object),
+            Self::Azure(stage) => stage.build_put(http, object),
+            Self::Gcs(stage) => stage.build_put(http, object),
+            #[cfg(test)]
+            Self::Local(_) => Err(not_over_http()),
+        }
+    }
+
+    fn build_head(
+        &self,
+        http: &reqwest::Client,
+        file_name: &str,
+    ) -> std::result::Result<RequestBuilder, ProtocolError> {
+        match self {
+            Self::S3(stage) => stage.build_head(http, file_name),
+            Self::Azure(stage) => stage.build_head(http, file_name),
+            Self::Gcs(stage) => stage.build_head(http, file_name),
+            #[cfg(test)]
+            Self::Local(_) => Err(not_over_http()),
+        }
+    }
+
+    /// Whether a rejection means the stage credentials have expired, judged the way the reference drivers do.
+    ///
+    /// A `HEAD` response carries no body, so for it the status alone has to decide. Misjudging a different rejection
+    /// as expiry costs one needless renewal, after which the same rejection is reported.
+    fn credentials_expired(&self, status: StatusCode, body: &[u8]) -> bool {
+        let mentions = |needle: &str| {
+            body.is_empty()
+                || body
+                    .windows(needle.len())
+                    .any(|window| window == needle.as_bytes())
+        };
+        match self {
+            Self::S3(_) => {
+                status == StatusCode::BAD_REQUEST && mentions("<Code>ExpiredToken</Code>")
+            }
+            Self::Azure(_) => {
+                status == StatusCode::FORBIDDEN
+                    && (mentions("Signature not valid in the specified time frame")
+                        || mentions("Server failed to authenticate the request"))
+            }
+            Self::Gcs(_) => status == StatusCode::UNAUTHORIZED,
+            #[cfg(test)]
+            Self::Local(_) => false,
+        }
+    }
+
+    /// Send a stage request, retrying transient failures, and return the first status `accept` takes.
+    ///
+    /// Writing a whole object under a fixed key with fixed bytes is idempotent — a replay lands the same object — and
+    /// each backend applies a single-request write atomically, so a retry cannot corrupt the stage. What it can do is
+    /// run forever against a wedged endpoint, which is why each attempt carries its own timeout and the loop is
+    /// bounded. Rejections such as `403` are returned as-is: replaying them would only repeat the rejection.
+    async fn send_with_retry<F, A>(
+        &self,
+        operation: StageOperation,
+        object: &str,
+        build: F,
+        timeout: Duration,
+        accept: A,
+    ) -> std::result::Result<StatusCode, StageError>
+    where
+        F: Fn() -> std::result::Result<RequestBuilder, ProtocolError>,
+        A: Fn(StatusCode) -> bool,
+    {
+        let mut attempt = 0;
+        loop {
+            let attempt_request = build().map_err(|error| StageError::Failed(error.into()))?;
+
+            let (error, retryable): (QueryScopedRepr, bool) =
+                match attempt_request.timeout(timeout).send().await {
+                    Ok(response) => {
+                        let status = response.status();
+                        if accept(status) {
+                            return Ok(status);
+                        }
+                        let body = response.bytes().await.unwrap_or_default();
+                        let error =
+                            NetworkError::stage_request(operation, object, status.as_u16(), &body)
+                                .into();
+                        if self.credentials_expired(status, &body) {
+                            return Err(StageError::CredentialsExpired(error));
+                        }
+                        (error, is_retryable_status(status))
+                    }
+                    // `without_url` before the error escapes: a reqwest error renders the URL it was given, and the
+                    // Azure object URL carries the SAS token in its query string.
+                    Err(error) if error.is_timeout() => {
+                        (TimeoutError::request(error.without_url()).into(), true)
+                    }
+                    Err(error) => {
+                        let retryable = is_transient_transport_error(&error);
+                        (NetworkError::request(error.without_url()).into(), retryable)
+                    }
+                };
+
+            if !retryable || attempt >= MAX_RETRIES {
+                return Err(StageError::Failed(error));
+            }
+
+            sleep(retry_delay(attempt)).await;
+            attempt += 1;
         }
     }
 }
 
-/// Send an upload, retrying transient failures.
-///
-/// Writing a whole object under a fixed key with fixed bytes is idempotent — a replay lands the same object — so a
-/// retry cannot corrupt the stage. What it can do is run forever against a wedged endpoint, which is why each attempt
-/// carries its own timeout and the loop is bounded. Rejections such as `403` are returned as-is: replaying them would
-/// only repeat the rejection.
-async fn send_with_retry<F>(build: F) -> std::result::Result<(), QueryScopedRepr>
-where
-    F: Fn() -> std::result::Result<RequestBuilder, ProtocolError>,
-{
-    let mut attempt = 0;
-    loop {
-        let attempt_request = build()?;
+#[cfg(test)]
+fn not_over_http() -> ProtocolError {
+    ProtocolError::invalid_field(
+        "data.stageInfo.locationType",
+        "a local stage is written directly, not over HTTP",
+    )
+}
 
-        let (error, retryable): (QueryScopedRepr, bool) =
-            match attempt_request.timeout(REQUEST_TIMEOUT).send().await {
-                Ok(response) => {
-                    let status = response.status();
-                    if status.is_success() {
-                        return Ok(());
-                    }
-                    let body = response.bytes().await.unwrap_or_default();
-                    (
-                        NetworkError::stage_upload(status.as_u16(), &body).into(),
-                        is_retryable_status(status),
-                    )
-                }
-                // `without_url` before the error escapes: a reqwest error renders the URL it was given, and the Azure
-                // object URL carries the SAS token in its query string.
-                Err(error) if error.is_timeout() => {
-                    (TimeoutError::request(error.without_url()).into(), true)
-                }
-                Err(error) => {
-                    let retryable = error.is_connect();
-                    (NetworkError::request(error.without_url()).into(), retryable)
-                }
-            };
-
-        if !retryable || attempt >= MAX_RETRIES {
-            return Err(error);
-        }
-
-        sleep(retry_delay(attempt)).await;
-        attempt += 1;
-    }
+/// How long one attempt to send `body_len` bytes may take before it is abandoned.
+fn upload_timeout(body_len: usize) -> Duration {
+    BASE_REQUEST_TIMEOUT + Duration::from_secs(body_len as u64 / MIN_UPLOAD_BYTES_PER_SEC)
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {
     status.is_server_error()
         || status == StatusCode::TOO_MANY_REQUESTS
         || status == StatusCode::REQUEST_TIMEOUT
+}
+
+/// Whether a transport failure is worth another attempt.
+///
+/// Beyond a failed connect, this covers a connection reset or dropped mid-body, which is the common way a large upload
+/// fails on a flaky link. A request that could not even be built, or a redirect loop, would fail identically again.
+fn is_transient_transport_error(error: &reqwest::Error) -> bool {
+    error.is_connect() || error.is_request() || error.is_body()
 }
 
 fn retry_delay(attempt: usize) -> Duration {
@@ -180,7 +318,7 @@ fn encode_path(segment: &str) -> String {
 ///
 /// Only `ContentEncryptionIV` and `WrappedContentKey.EncryptedKey` are read back; the rest is fixed boilerplate that
 /// the reference drivers also emit verbatim.
-fn encryption_data(encrypted: &EncryptedFile) -> String {
+fn encryption_data(encrypted: &EncryptionMetadata) -> String {
     serde_json::json!({
         "EncryptionMode": "FullBlob",
         "WrappedContentKey": {
@@ -259,6 +397,57 @@ mod tests {
     }
 
     #[test]
+    fn the_attempt_timeout_grows_with_the_body() {
+        assert_eq!(upload_timeout(0), BASE_REQUEST_TIMEOUT);
+        // A 256 MiB body is given time to move at the minimum rate, rather than the fixed ceiling that would time a
+        // slow link out on every attempt.
+        assert_eq!(
+            upload_timeout(256 * 1024 * 1024),
+            BASE_REQUEST_TIMEOUT + Duration::from_secs(1024)
+        );
+    }
+
+    fn gcs_stage() -> StageClient {
+        let mut info = stage_info("GCS", "bucket/");
+        info.creds.gcs_access_token = Some("token".to_string());
+        StageClient::from_stage_info(&info).unwrap()
+    }
+
+    #[test]
+    fn expiry_is_recognised_per_backend() {
+        let mut s3 = stage_info("S3", "bucket/");
+        s3.creds.aws_key_id = Some("key".to_string());
+        s3.creds.aws_secret_key = Some("secret".to_string());
+        let s3 = StageClient::from_stage_info(&s3).unwrap();
+        let expired = b"<Error><Code>ExpiredToken</Code><Message>The provided token has expired.</Message></Error>";
+        assert!(s3.credentials_expired(StatusCode::BAD_REQUEST, expired));
+        // A HEAD response has no body, so its status has to decide.
+        assert!(s3.credentials_expired(StatusCode::BAD_REQUEST, b""));
+        assert!(!s3.credentials_expired(
+            StatusCode::BAD_REQUEST,
+            b"<Error><Code>InvalidArgument</Code></Error>"
+        ));
+        assert!(!s3.credentials_expired(StatusCode::FORBIDDEN, expired));
+
+        let mut azure = stage_info("AZURE", "container/");
+        azure.storage_account = Some("account".to_string());
+        azure.creds.azure_sas_token = Some("sig=abc".to_string());
+        let azure = StageClient::from_stage_info(&azure).unwrap();
+        assert!(azure.credentials_expired(
+            StatusCode::FORBIDDEN,
+            b"<Error><Code>AuthenticationFailed</Code><Message>Server failed to authenticate the request.</Message></Error>"
+        ));
+        assert!(!azure.credentials_expired(
+            StatusCode::FORBIDDEN,
+            b"<Error><Code>AuthorizationPermissionMismatch</Code></Error>"
+        ));
+
+        let gcs = gcs_stage();
+        assert!(gcs.credentials_expired(StatusCode::UNAUTHORIZED, b""));
+        assert!(!gcs.credentials_expired(StatusCode::FORBIDDEN, b""));
+    }
+
+    #[test]
     fn only_transient_statuses_are_retried() {
         assert!(is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR));
         assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
@@ -321,7 +510,14 @@ mod tests {
             spawn_status_server(vec![StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK]);
 
         let client = reqwest::Client::new();
-        send_with_retry(|| Ok(client.put(url.clone()).body(b"payload".to_vec())))
+        gcs_stage()
+            .send_with_retry(
+                StageOperation::Upload,
+                "object",
+                || Ok(client.put(url.clone()).body(b"payload".to_vec())),
+                BASE_REQUEST_TIMEOUT,
+                |status| status.is_success(),
+            )
             .await
             .expect("the retry must win");
 
@@ -331,22 +527,32 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    // Real time: a paused clock auto-advances past the attempt timeout while reqwest waits on real I/O, so the first
+    // attempt would time out before the server answers. Neither case retries, so no backoff is spent.
+    #[tokio::test]
     async fn a_rejected_upload_is_not_replayed() {
         let (url, server) = spawn_status_server(vec![StatusCode::FORBIDDEN]);
 
         let client = reqwest::Client::new();
         // Query-scoped errors gain their query id at the executor boundary; here the repr is widened directly.
-        let failure = send_with_retry(|| Ok(client.put(url.clone()).body(b"payload".to_vec())))
+        let failure = gcs_stage()
+            .send_with_retry(
+                StageOperation::Upload,
+                "object",
+                || Ok(client.put(url.clone()).body(b"payload".to_vec())),
+                BASE_REQUEST_TIMEOUT,
+                |status| status.is_success(),
+            )
             .await
             .expect_err("403 must not be retried");
+        assert!(matches!(failure, StageError::Failed(_)));
         // Query-scoped errors gain their query id at the executor boundary; here the repr is widened directly.
-        let error = crate::error::with_optional_query_id(failure, None);
+        let error = crate::error::with_optional_query_id(QueryScopedRepr::from(failure), None);
 
         assert_eq!(error.kind(), ErrorKind::Network);
         assert_eq!(
             error.to_string(),
-            "stage upload failed with HTTP 403: ",
+            "stage upload of object failed with HTTP 403: ",
             "the error must name the upload, not a chunk download"
         );
         assert!(
@@ -355,10 +561,111 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_expired_credential_is_reported_for_renewal_rather_than_retried() {
+        let (url, server) = spawn_status_server(vec![StatusCode::UNAUTHORIZED]);
+
+        let client = reqwest::Client::new();
+        let failure = gcs_stage()
+            .send_with_retry(
+                StageOperation::Upload,
+                "object",
+                || Ok(client.put(url.clone()).body(b"payload".to_vec())),
+                BASE_REQUEST_TIMEOUT,
+                |status| status.is_success(),
+            )
+            .await
+            .expect_err("401 must fail");
+
+        assert!(
+            matches!(failure, StageError::CredentialsExpired(_)),
+            "{failure:?}"
+        );
+        assert!(
+            !server.await.unwrap(),
+            "an expired credential must not be replayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_existence_check_is_not_reported_as_an_upload() {
+        let (url, server) = spawn_status_server(vec![StatusCode::FORBIDDEN]);
+
+        let client = reqwest::Client::new();
+        let failure = gcs_stage()
+            .send_with_retry(
+                StageOperation::ExistenceCheck,
+                "a.csv.gz",
+                || Ok(client.head(url.clone())),
+                BASE_REQUEST_TIMEOUT,
+                |status| status.is_success() || status == StatusCode::NOT_FOUND,
+            )
+            .await
+            .expect_err("403 must fail");
+        let error = crate::error::with_optional_query_id(QueryScopedRepr::from(failure), None);
+
+        assert_eq!(
+            error.to_string(),
+            "stage existence check for a.csv.gz failed with HTTP 403: "
+        );
+        assert!(!server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_head_treats_not_found_as_an_answer_rather_than_a_failure() {
+        let (url, server) = spawn_status_server(vec![StatusCode::NOT_FOUND]);
+
+        let client = reqwest::Client::new();
+        let status = gcs_stage()
+            .send_with_retry(
+                StageOperation::Upload,
+                "object",
+                || Ok(client.head(url.clone())),
+                BASE_REQUEST_TIMEOUT,
+                |status| status.is_success() || status == StatusCode::NOT_FOUND,
+            )
+            .await
+            .expect("404 answers the question");
+
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_connection_dropped_mid_request_is_retried() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+            // The first connection is accepted and dropped without a response, as a reset link would.
+            let (socket, _) = listener.accept().await.expect("accept");
+            drop(socket);
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            read_http_request(&mut socket).await.expect("request");
+            write_json_response(&mut socket, StatusCode::OK, "")
+                .await
+                .expect("response");
+        });
+
+        let url = Url::parse(&format!("http://{addr}/object")).expect("url");
+        let client = reqwest::Client::new();
+        gcs_stage()
+            .send_with_retry(
+                StageOperation::Upload,
+                "object",
+                || Ok(client.put(url.clone()).body(b"payload".to_vec())),
+                BASE_REQUEST_TIMEOUT,
+                |status| status.is_success(),
+            )
+            .await
+            .expect("a dropped connection must be retried");
+        server.await.unwrap();
+    }
+
     #[test]
     fn the_encryption_envelope_carries_the_wrapped_key_and_iv() {
-        let encrypted = EncryptedFile {
-            ciphertext: Vec::new(),
+        let encrypted = EncryptionMetadata {
             wrapped_key_b64: "wrapped".to_string(),
             iv_b64: "iv".to_string(),
             matdesc: "{}".to_string(),

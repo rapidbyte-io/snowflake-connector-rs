@@ -7,6 +7,7 @@ mod handle;
 mod manifest;
 #[cfg(feature = "put")]
 mod put;
+mod sql;
 pub(crate) mod wire;
 
 pub(crate) use builder::StatementParts;

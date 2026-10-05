@@ -12,6 +12,11 @@ pub(crate) struct WireTransferPayload {
     pub(crate) src_locations: Vec<String>,
     pub(crate) auto_compress: bool,
     pub(crate) source_compression: String,
+    /// Whether an object already in the stage under the target name is replaced (`OVERWRITE = TRUE`) or left alone
+    /// and reported as skipped.
+    pub(crate) overwrite: bool,
+    /// How many files to upload at once, from the statement's `PARALLEL` option.
+    pub(crate) parallel: usize,
     pub(crate) stage_info: WireStageInfo,
     pub(crate) encryption_material: Option<WireEncryptionMaterial>,
 }
@@ -45,6 +50,10 @@ impl WireTransferPayload {
             auto_compress: convert(parts.auto_compress).unwrap_or(true),
             source_compression: convert(parts.source_compression)
                 .unwrap_or_else(|| AUTO_DETECT.to_string()),
+            // `OVERWRITE` defaults to FALSE, and the reference drivers read an absent field the same way.
+            overwrite: convert(parts.overwrite).unwrap_or(false),
+            // The reference drivers upload one file at a time when the server names no parallelism.
+            parallel: convert(parts.parallel).unwrap_or(1),
             stage_info,
             // Only an upload carries a single material object; a download sends an array, which is discarded. Both
             // shapes must be tolerated because parsing happens before the command is inspected.
@@ -72,6 +81,8 @@ pub(crate) struct WireTransferParts {
     pub(crate) src_locations: Option<serde_json::Value>,
     pub(crate) auto_compress: Option<serde_json::Value>,
     pub(crate) source_compression: Option<serde_json::Value>,
+    pub(crate) overwrite: Option<serde_json::Value>,
+    pub(crate) parallel: Option<serde_json::Value>,
     pub(crate) stage_info: Option<serde_json::Value>,
     pub(crate) encryption_material: Option<serde_json::Value>,
 }
@@ -158,7 +169,7 @@ pub(crate) struct WireStageCreds {
 }
 
 /// The key material used to client-side encrypt every file in this transfer.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WireEncryptionMaterial {
     pub(crate) query_stage_master_key: String,
@@ -213,6 +224,8 @@ mod tests {
 
         assert_eq!(transfer.src_locations, ["/tmp/data.csv"]);
         assert!(!transfer.auto_compress);
+        assert!(transfer.overwrite);
+        assert_eq!(transfer.parallel, 4);
         assert_eq!(transfer.source_compression, "auto_detect");
         assert!(transfer.encryption_material.is_none());
 
@@ -256,6 +269,9 @@ mod tests {
 
         assert!(transfer.auto_compress);
         assert_eq!(transfer.source_compression, AUTO_DETECT);
+        // `OVERWRITE` defaults to FALSE, so an absent field must not replace files already in the stage.
+        assert!(!transfer.overwrite);
+        assert_eq!(transfer.parallel, 1);
         // The flag stays absent rather than defaulting: the encryption decision follows the key material.
         assert_eq!(transfer.stage_info.is_client_side_encrypted, None);
     }

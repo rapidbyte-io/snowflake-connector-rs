@@ -4,7 +4,10 @@ use crate::{error::IoError, statement::wire::put::WireStageInfo};
 
 use super::UploadObject;
 
-/// A stage backed by a local directory, used by test deployments.
+/// A stage backed by a local directory.
+///
+/// Only Snowflake's internal test deployments answer with one, so it exists here to let the upload pipeline be
+/// exercised end to end without a cloud backend; outside tests the stage type is refused.
 pub(in crate::statement::put) struct LocalStage {
     directory: PathBuf,
 }
@@ -16,29 +19,38 @@ impl LocalStage {
         }
     }
 
-    pub(in crate::statement::put) fn write(
+    pub(in crate::statement::put) async fn exists(&self, file_name: &str) -> bool {
+        tokio::fs::try_exists(self.directory.join(file_name))
+            .await
+            .unwrap_or(false)
+    }
+
+    pub(in crate::statement::put) async fn write(
         &self,
         object: &UploadObject<'_>,
     ) -> std::result::Result<(), IoError> {
         let target = self.directory.join(object.file_name);
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
+            tokio::fs::create_dir_all(parent)
+                .await
                 .map_err(|error| IoError::stage_write(parent.to_string_lossy(), error))?;
         }
-        std::fs::write(&target, &object.body)
+        tokio::fs::write(&target, &object.body)
+            .await
             .map_err(|error| IoError::stage_write(target.to_string_lossy(), error))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use uuid::Uuid;
 
     use super::*;
     use crate::{Error, ErrorKind, statement::put::stage::tests::stage_info};
 
-    #[test]
-    fn writing_places_the_bytes_under_the_stage_directory() {
+    #[tokio::test]
+    async fn writing_places_the_bytes_under_the_stage_directory() {
         let directory =
             std::env::temp_dir().join(format!("snowflake-put-local-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
@@ -47,11 +59,11 @@ mod tests {
         stage
             .write(&UploadObject {
                 file_name: "data.csv.gz",
-                body: b"payload".to_vec(),
+                body: Bytes::from_static(b"payload"),
                 digest_b64: "digest",
                 encryption: None,
-                content_encoding: Some("gzip"),
             })
+            .await
             .unwrap();
 
         assert_eq!(
@@ -61,18 +73,18 @@ mod tests {
         std::fs::remove_dir_all(&directory).ok();
     }
 
-    #[test]
-    fn a_write_failure_is_an_io_error_naming_the_path() {
+    #[tokio::test]
+    async fn a_write_failure_is_an_io_error_naming_the_path() {
         let stage = LocalStage::new(&stage_info("LOCAL_FS", "/proc/nonexistent-stage-dir"));
 
         let error: Error = stage
             .write(&UploadObject {
                 file_name: "data.csv",
-                body: b"payload".to_vec(),
+                body: Bytes::from_static(b"payload"),
                 digest_b64: "digest",
                 encryption: None,
-                content_encoding: None,
             })
+            .await
             .unwrap_err()
             .into();
 

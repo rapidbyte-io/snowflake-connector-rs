@@ -10,7 +10,10 @@ const REGIONAL_ONLY_REGION: &str = "me-central2";
 
 /// A Google Cloud Storage stage reached with a downscoped OAuth token.
 pub(in crate::statement::put) struct GcsStage {
-    url_prefix: String,
+    /// Everything before the object key: scheme, host and, for path-style hosts, the bucket.
+    base_url: String,
+    /// The stage's key prefix, empty or ending in `/`.
+    prefix: String,
     access_token: String,
 }
 
@@ -54,32 +57,25 @@ impl GcsStage {
         };
 
         Ok(Self {
-            url_prefix: format!("{base}/{prefix}"),
+            base_url: base,
+            prefix,
             access_token,
         })
     }
 
     fn object_url(&self, file_name: &str) -> std::result::Result<Url, ProtocolError> {
-        parse_stage_url(&format!("{}{}", self.url_prefix, encode_path(file_name)))
+        let key = format!("{}{file_name}", self.prefix);
+        parse_stage_url(&format!("{}/{}", self.base_url, encode_path(&key)))
     }
 
-    pub(in crate::statement::put) fn build_request(
+    pub(in crate::statement::put) fn build_put(
         &self,
         http: &reqwest::Client,
         object: &UploadObject<'_>,
     ) -> std::result::Result<RequestBuilder, ProtocolError> {
-        let url = self.object_url(object.file_name)?;
-
-        let mut request = http
-            .request(Method::PUT, url)
-            .header("authorization", format!("Bearer {}", self.access_token))
+        let mut request = self
+            .authorized(http, Method::PUT, object.file_name)?
             .header("x-goog-meta-sfc-digest", object.digest_b64);
-
-        if object.content_encoding.is_some() {
-            // Deliberately blank rather than the real coding: GCS transparently decompresses on read whatever it is
-            // told the object is encoded with, which would hand Snowflake bytes it never staged.
-            request = request.header("content-encoding", "");
-        }
 
         if let Some(encrypted) = object.encryption {
             request = request
@@ -89,11 +85,32 @@ impl GcsStage {
 
         Ok(request.body(object.body.clone()))
     }
+
+    pub(in crate::statement::put) fn build_head(
+        &self,
+        http: &reqwest::Client,
+        file_name: &str,
+    ) -> std::result::Result<RequestBuilder, ProtocolError> {
+        self.authorized(http, Method::HEAD, file_name)
+    }
+
+    fn authorized(
+        &self,
+        http: &reqwest::Client,
+        method: Method,
+        file_name: &str,
+    ) -> std::result::Result<RequestBuilder, ProtocolError> {
+        Ok(http
+            .request(method, self.object_url(file_name)?)
+            .header("authorization", format!("Bearer {}", self.access_token)))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{super::EncryptedFile, *};
+    use bytes::Bytes;
+
+    use super::{super::EncryptionMetadata, *};
     use crate::{Error, ErrorKind, statement::put::stage::tests::stage_info};
 
     fn with_token(location: &str) -> WireStageInfo {
@@ -163,24 +180,22 @@ mod tests {
     }
 
     #[test]
-    fn the_request_sends_a_bearer_token_and_blanks_content_encoding_for_gzip() {
+    fn the_request_sends_a_bearer_token_and_no_content_encoding_for_gzip() {
         let stage = GcsStage::new(&with_token("bucket/prefix/")).unwrap();
-        let encrypted = EncryptedFile {
-            ciphertext: Vec::new(),
+        let encrypted = EncryptionMetadata {
             wrapped_key_b64: "d3JhcHBlZA==".to_string(),
             iv_b64: "aXY=".to_string(),
             matdesc: r#"{"queryId":"q1"}"#.to_string(),
         };
 
         let request = stage
-            .build_request(
+            .build_put(
                 &reqwest::Client::new(),
                 &UploadObject {
                     file_name: "data.csv.gz",
-                    body: b"ciphertext".to_vec(),
+                    body: Bytes::from_static(b"ciphertext"),
                     digest_b64: "ZGlnZXN0",
                     encryption: Some(&encrypted),
-                    content_encoding: Some("gzip"),
                 },
             )
             .unwrap()
@@ -191,8 +206,26 @@ mod tests {
         assert_eq!(headers["authorization"], "Bearer token");
         assert_eq!(headers["x-goog-meta-sfc-digest"], "ZGlnZXN0");
         assert_eq!(headers["x-goog-meta-matdesc"], r#"{"queryId":"q1"}"#);
-        // Blank rather than "gzip": GCS would otherwise decompress on read and hand back bytes we never staged.
-        assert_eq!(headers["content-encoding"], "");
+        // GCS transparently decompresses on read an object it was told is gzip-encoded, which would hand Snowflake
+        // bytes it never staged. The reference drivers send the header blank; leaving it out is the same thing.
+        assert!(!headers.contains_key("content-encoding"));
+    }
+
+    #[test]
+    fn an_existence_check_is_an_authorized_head_on_the_object() {
+        let stage = GcsStage::new(&with_token("bucket/prefix/")).unwrap();
+        let request = stage
+            .build_head(&reqwest::Client::new(), "data.csv.gz")
+            .unwrap()
+            .build()
+            .unwrap();
+
+        assert_eq!(request.method(), Method::HEAD);
+        assert_eq!(
+            request.url().as_str(),
+            "https://storage.googleapis.com/bucket/prefix/data.csv.gz"
+        );
+        assert_eq!(request.headers()["authorization"], "Bearer token");
     }
 
     #[test]
@@ -206,25 +239,37 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_object_sends_no_content_encoding_header_at_all() {
+    fn a_stage_prefix_with_url_syntax_is_percent_encoded_too() {
+        let stage = GcsStage::new(&with_token("bucket/batch #1/100%/")).unwrap();
+
+        let url = stage.object_url("a.csv.gz").unwrap();
+
+        assert_eq!(url.path(), "/bucket/batch%20%231/100%25/a.csv.gz");
+        assert_eq!(
+            url.fragment(),
+            None,
+            "a `#` in the prefix must not start a fragment"
+        );
+    }
+
+    #[test]
+    fn a_plain_object_sends_no_encryption_metadata() {
         let stage = GcsStage::new(&with_token("bucket/")).unwrap();
 
         let request = stage
-            .build_request(
+            .build_put(
                 &reqwest::Client::new(),
                 &UploadObject {
                     file_name: "a.csv",
-                    body: b"plain".to_vec(),
+                    body: Bytes::from_static(b"plain"),
                     digest_b64: "ZA==",
                     encryption: None,
-                    content_encoding: None,
                 },
             )
             .unwrap()
             .build()
             .unwrap();
 
-        assert!(!request.headers().contains_key("content-encoding"));
         assert!(!request.headers().contains_key("x-goog-meta-encryptiondata"));
     }
 

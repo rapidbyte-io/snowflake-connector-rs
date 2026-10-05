@@ -6,10 +6,12 @@ use crate::statement::wire::response::{WireQueryData, WireRowType};
 
 /// Result status for a file that was uploaded.
 pub(super) const UPLOADED: &str = "UPLOADED";
-/// Result status for a file whose upload failed; the reason goes in the `message` column.
-pub(super) const ERROR: &str = "ERROR";
+/// Result status for a file left alone because the stage already held it and `OVERWRITE` was not set.
+pub(super) const SKIPPED: &str = "SKIPPED";
 
 /// One row of a `PUT` result.
+///
+/// `source` is the file's base name, as the reference drivers report it.
 #[derive(Debug)]
 pub(super) struct PutRow {
     pub(super) source: String,
@@ -127,7 +129,7 @@ mod tests {
 
     #[test]
     fn the_synthesized_payload_builds_a_cursor_with_the_eight_upload_columns() {
-        let data = synthesize(Arc::from("query-id"), vec![row("/tmp/a.csv", "a.csv.gz")]);
+        let data = synthesize(Arc::from("query-id"), vec![row("a.csv", "a.csv.gz")]);
         let manifest = ResultManifest::try_from(data).expect("manifest must build");
 
         let names: Vec<_> = manifest
@@ -154,7 +156,7 @@ mod tests {
 
     #[test]
     fn sizes_are_rendered_as_json_strings_like_snowflake_does() {
-        let data = synthesize(Arc::from("query-id"), vec![row("/tmp/a.csv", "a.csv.gz")]);
+        let data = synthesize(Arc::from("query-id"), vec![row("a.csv", "a.csv.gz")]);
 
         let text = rowset_text(&data);
         assert!(
@@ -168,46 +170,46 @@ mod tests {
     fn file_names_needing_json_escaping_survive_serialization() {
         let data = synthesize(
             Arc::from("query-id"),
-            vec![row(r#"/tmp/we"ird\name.csv"#, "out.gz")],
+            vec![row(r#"we"ird\name.csv"#, "out.gz")],
         );
 
         let parsed: Vec<Vec<String>> =
             serde_json::from_slice(data.row_set_bytes.as_ref().unwrap()).expect("valid json");
-        assert_eq!(parsed[0][0], r#"/tmp/we"ird\name.csv"#);
+        assert_eq!(parsed[0][0], r#"we"ird\name.csv"#);
     }
 
     #[test]
-    fn rows_are_sorted_by_source_path() {
+    fn rows_are_sorted_by_source() {
         let data = synthesize(
             Arc::from("query-id"),
-            vec![row("/tmp/b.csv", "b.gz"), row("/tmp/a.csv", "a.gz")],
+            vec![row("b.csv", "b.gz"), row("a.csv", "a.gz")],
         );
 
         let parsed: Vec<Vec<String>> =
             serde_json::from_slice(data.row_set_bytes.as_ref().unwrap()).expect("valid json");
-        assert_eq!(parsed[0][0], "/tmp/a.csv");
-        assert_eq!(parsed[1][0], "/tmp/b.csv");
+        assert_eq!(parsed[0][0], "a.csv");
+        assert_eq!(parsed[1][0], "b.csv");
     }
 
     #[test]
-    fn a_failed_file_reports_an_error_row_carrying_its_message() {
-        let mut failed = row("/tmp/a.csv", "a.csv.gz");
-        failed.status = ERROR;
-        failed.message = "stage upload failed with HTTP 403".to_string();
-        failed.target_size = 0;
+    fn a_skipped_file_reports_no_target_size() {
+        let mut skipped = row("a.csv", "a.csv.gz");
+        skipped.status = SKIPPED;
+        skipped.target_size = 0;
 
-        let data = synthesize(Arc::from("query-id"), vec![failed]);
+        let data = synthesize(Arc::from("query-id"), vec![skipped]);
 
         let parsed: Vec<Vec<String>> =
             serde_json::from_slice(data.row_set_bytes.as_ref().unwrap()).expect("valid json");
-        assert_eq!(parsed[0][6], "ERROR");
-        assert_eq!(parsed[0][7], "stage upload failed with HTTP 403");
+        assert_eq!(parsed[0][3], "0");
+        assert_eq!(parsed[0][6], "SKIPPED");
+        assert_eq!(parsed[0][7], "");
     }
 
     #[test]
     fn the_synthesized_payload_is_not_mistaken_for_another_command() {
         // `command` must be cleared, or feeding the payload back through the executor would loop.
-        let data = synthesize(Arc::from("query-id"), vec![row("/tmp/a.csv", "a.gz")]);
+        let data = synthesize(Arc::from("query-id"), vec![row("a.csv", "a.gz")]);
 
         assert!(data.command.is_none());
         assert!(data.transfer.is_none());

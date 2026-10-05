@@ -26,12 +26,12 @@ pub(crate) use parse::RowsetParseError;
 pub(crate) use query_scoped::{
     QueryScopedError, QueryScopedRepr, QueryScopedResult, with_optional_query_id,
 };
-#[cfg(feature = "put")]
-pub(crate) use repr::IoError;
 pub(crate) use repr::{
     AuthError, CancelledError, ConfigError, InternalError, NetworkError, ProtocolError,
     ServerError, SessionExpiredError, TimeoutError,
 };
+#[cfg(feature = "put")]
+pub(crate) use repr::{IoError, StageOperation};
 
 const VALUE_PREVIEW_MAX_CHARS: usize = 128;
 const JSON_BODY_PREVIEW_MAX_BYTES: usize = 1024;
@@ -525,8 +525,15 @@ impl NetworkError {
     }
 
     #[cfg(feature = "put")]
-    pub(crate) fn stage_upload(status: u16, body: impl AsRef<[u8]>) -> Self {
-        Self::StageUpload {
+    pub(crate) fn stage_request(
+        operation: StageOperation,
+        object: impl Into<String>,
+        status: u16,
+        body: impl AsRef<[u8]>,
+    ) -> Self {
+        Self::StageRequest {
+            operation,
+            object: object.into().into_boxed_str(),
             status,
             body_preview: truncate_preview_lossy_bytes(body.as_ref(), JSON_BODY_PREVIEW_MAX_BYTES),
         }
@@ -550,6 +557,55 @@ impl IoError {
         }
     }
 
+    pub(crate) fn duplicate_target(
+        target: impl Into<String>,
+        first: impl Into<String>,
+        second: impl Into<String>,
+    ) -> Self {
+        Self::DuplicateTarget {
+            target: target.into().into_boxed_str(),
+            first: first.into().into_boxed_str(),
+            second: second.into().into_boxed_str(),
+        }
+    }
+
+    pub(crate) fn no_match(pattern: impl Into<String>) -> Self {
+        Self::NoMatch {
+            pattern: pattern.into().into_boxed_str(),
+        }
+    }
+
+    pub(crate) fn invalid_pattern(pattern: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::InvalidPattern {
+            pattern: pattern.into().into_boxed_str(),
+            message: message.into().into_boxed_str(),
+        }
+    }
+
+    pub(crate) fn not_a_file(path: impl Into<String>) -> Self {
+        Self::NotAFile {
+            path: path.into().into_boxed_str(),
+        }
+    }
+
+    pub(crate) fn unsupported_compression(
+        path: impl Into<String>,
+        compression: &'static str,
+    ) -> Self {
+        Self::UnsupportedCompression {
+            path: path.into().into_boxed_str(),
+            compression,
+        }
+    }
+
+    pub(crate) fn compress(path: impl Into<String>, source: std::io::Error) -> Self {
+        Self::Compress {
+            path: path.into().into_boxed_str(),
+            source,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn stage_write(path: impl Into<String>, source: std::io::Error) -> Self {
         Self::StageWrite {
             path: path.into().into_boxed_str(),
@@ -687,14 +743,6 @@ impl ProtocolError {
     pub(crate) fn gzip_decode(source: std::io::Error) -> Self {
         Self::InvalidChunkFormat {
             message: Box::from("gzip decompression failed"),
-            source: Some(Box::new(source)),
-        }
-    }
-
-    #[cfg(feature = "put")]
-    pub(crate) fn gzip_encode(source: std::io::Error) -> Self {
-        Self::InvalidChunkFormat {
-            message: Box::from("gzip compression failed"),
             source: Some(Box::new(source)),
         }
     }
